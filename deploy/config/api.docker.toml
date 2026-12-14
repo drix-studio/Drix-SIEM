@@ -1,0 +1,12 @@
+# Web API configuration for docker-compose. Paths are inside the container.
+listen = "0.0.0.0:8443"
+cert_file = "/run/secrets/api_crt"
+key_file = "/run/secrets/api_key"
+database = "/var/lib/siem/api.sqlite"
+web_dir = "/srv/web"
+
+[clickhouse]
+url = "https://clickhouse:8443"
+user = "siem_read"
+password_file = "/run/secrets/ch_read_password"
+ca_file = "/run/secrets/ca_crt"

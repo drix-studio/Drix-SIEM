@@ -1,0 +1,27 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+# cargo-fuzz needs nightly and its own profile, so it lives outside the workspace.
+exclude = ["fuzz"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.94"
+publish = false
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+# These crates handle attacker-controlled input. A stray unwrap() is a remote
+# crash, so it must be justified with an explicit #[allow] or avoided.
+unwrap_used = "warn"
+expect_used = "warn"
+panic = "warn"
+indexing_slicing = "warn"
+
+[profile.release]
+lto = "thin"
+strip = "debuginfo"

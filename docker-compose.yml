@@ -1,0 +1,105 @@
+# Run scripts/bootstrap.sh once before the first `docker compose up`.
+name: drix-siem
+
+# Applied to our own containers: no root, no Linux capabilities, and a read-only
+# file system except for the data volume.
+x-hardening: &hardening
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+  restart: unless-stopped
+  logging: &logging
+    driver: json-file
+    options: { max-size: 10m, max-file: "3" }
+
+services:
+  clickhouse:
+    image: clickhouse/clickhouse-server:26.8
+    restart: unless-stopped
+    logging: *logging
+    # Only reachable from the other containers: no published ports.
+    networks: [backend]
+    environment:
+      CLICKHOUSE_USER: siem_admin
+      CLICKHOUSE_PASSWORD_FILE: /run/secrets/ch_admin_password
+      CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT: "1"
+    secrets: [ch_admin_password, clickhouse_crt, clickhouse_key, ca_crt]
+    volumes:
+      - clickhouse-data:/var/lib/clickhouse
+      - ./deploy/clickhouse/config.d/siem.xml:/etc/clickhouse-server/config.d/siem.xml:ro
+    ulimits:
+      nofile: { soft: 262144, hard: 262144 }
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "--ca-certificate=/run/secrets/ca_crt", "https://localhost:8443/ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 30
+
+  # Runs once per start: applies the schema and the least-privilege users.
+  migrate:
+    image: clickhouse/clickhouse-server:26.8
+    entrypoint: ["bash", "/siem/migrate.sh"]
+    restart: "no"
+    networks: [backend]
+    secrets: [ch_admin_password, ch_ingest_password, ch_read_password, ca_crt]
+    volumes:
+      - ./deploy/clickhouse/migrate.sh:/siem/migrate.sh:ro
+      - ./deploy/clickhouse/client.xml:/siem/client.xml:ro
+      - ./deploy/clickhouse/migrations:/siem/migrations:ro
+    depends_on:
+      clickhouse: { condition: service_healthy }
+
+  collector:
+    <<: *hardening
+    build: { context: ., target: collector }
+    networks: [backend, edge]
+    ports:
+      - "${SIEM_SYSLOG_BIND:-0.0.0.0}:514:5514/udp"
+      - "${SIEM_SYSLOG_BIND:-0.0.0.0}:514:5514/tcp"
+      - "${SIEM_SYSLOG_BIND:-0.0.0.0}:6514:6514/tcp"
+    secrets: [ch_ingest_password, ca_crt, collector_crt, collector_key]
+    volumes:
+      - collector-data:/var/lib/siem
+      - ./deploy/config/collector.docker.toml:/etc/siem/collector.toml:ro
+    # Gives the collector time to write its buffer to disk.
+    stop_grace_period: 45s
+    depends_on:
+      # Ordering only. The collector runs fine without ClickHouse and buffers, but
+      # on the very first start the table should exist before events arrive.
+      migrate: { condition: service_completed_successfully }
+
+  api:
+    <<: *hardening
+    build: { context: ., target: api }
+    networks: [backend, edge]
+    ports:
+      # Local machine only by default. Set SIEM_UI_BIND=0.0.0.0 to open it up.
+      - "${SIEM_UI_BIND:-127.0.0.1}:8443:8443"
+    secrets: [ch_read_password, ca_crt, api_crt, api_key]
+    volumes:
+      - api-data:/var/lib/siem
+      - ./deploy/config/api.docker.toml:/etc/siem/api.toml:ro
+    depends_on:
+      migrate: { condition: service_completed_successfully }
+
+networks:
+  # `internal` means no route to the outside, in either direction.
+  backend: { internal: true }
+  edge: {}
+
+volumes:
+  clickhouse-data:
+  collector-data:
+  api-data:
+
+secrets:
+  ch_admin_password: { file: ./secrets/ch_admin_password }
+  ch_ingest_password: { file: ./secrets/ch_ingest_password }
+  ch_read_password: { file: ./secrets/ch_read_password }
+  ca_crt: { file: ./secrets/ca.crt }
+  clickhouse_crt: { file: ./secrets/clickhouse.crt }
+  clickhouse_key: { file: ./secrets/clickhouse.key }
+  collector_crt: { file: ./secrets/collector.crt }
+  collector_key: { file: ./secrets/collector.key }
+  api_crt: { file: ./secrets/api.crt }
+  api_key: { file: ./secrets/api.key }

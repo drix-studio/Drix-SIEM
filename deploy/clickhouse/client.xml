@@ -1,0 +1,10 @@
+<config>
+    <openSSL>
+        <client>
+            <loadDefaultCAFile>false</loadDefaultCAFile>
+            <caConfig>/run/secrets/ca_crt</caConfig>
+            <verificationMode>strict</verificationMode>
+            <invalidCertificateHandler><name>RejectCertificateHandler</name></invalidCertificateHandler>
+        </client>
+    </openSSL>
+</config>

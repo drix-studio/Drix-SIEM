@@ -1,0 +1,35 @@
+# Separate from the main workspace: cargo-fuzz needs the nightly compiler.
+#   cargo install cargo-fuzz
+#   cargo +nightly fuzz run parse -- -max_total_time=60
+[package]
+name = "siem-fuzz"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+chrono = { version = "0.4", default-features = false, features = ["std"] }
+chrono-tz = "0.10"
+libfuzzer-sys = "0.4"
+serde_json = "1"
+siem-parser = { path = "../crates/siem-parser" }
+siem-schema = { path = "../crates/siem-schema" }
+
+[[bin]]
+name = "parse"
+path = "fuzz_targets/parse.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "cef"
+path = "fuzz_targets/cef.rs"
+test = false
+doc = false
+bench = false
+
+[workspace]

@@ -1,0 +1,307 @@
+//! SQLite storage for users, sessions and the audit log.
+
+use std::path::Path;
+use std::sync::{Arc, Mutex, PoisonError};
+
+use anyhow::Context;
+use chrono::{DateTime, Utc};
+use rusqlite::{Connection, OptionalExtension, params};
+use serde_json::Value;
+
+const SCHEMA: &str = "
+    PRAGMA journal_mode = WAL;
+    PRAGMA foreign_keys = ON;
+    PRAGMA busy_timeout = 5000;
+
+    CREATE TABLE IF NOT EXISTS users (
+        id            INTEGER PRIMARY KEY,
+        username      TEXT NOT NULL UNIQUE COLLATE NOCASE,
+        password_hash TEXT NOT NULL,
+        created_at    INTEGER NOT NULL
+    ) STRICT;
+
+    -- Only a hash of the session token is stored, so a copy of this file does not
+    -- contain anything that can be used as a login cookie.
+    CREATE TABLE IF NOT EXISTS sessions (
+        token_hash BLOB PRIMARY KEY,
+        user_id    INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        created_at INTEGER NOT NULL,
+        last_seen  INTEGER NOT NULL
+    ) STRICT, WITHOUT ROWID;
+
+    CREATE TABLE IF NOT EXISTS audit_log (
+        id       INTEGER PRIMARY KEY AUTOINCREMENT,
+        at       INTEGER NOT NULL,
+        username TEXT NOT NULL,
+        ip       TEXT NOT NULL,
+        action   TEXT NOT NULL,
+        outcome  TEXT NOT NULL,
+        detail   TEXT NOT NULL
+    ) STRICT;
+
+    -- Append-only, so a bug in our own code cannot rewrite history. (Someone with
+    -- write access to the file still can; sending the log elsewhere solves that.)
+    CREATE TRIGGER IF NOT EXISTS audit_no_update BEFORE UPDATE ON audit_log
+        BEGIN SELECT RAISE(ABORT, 'audit_log is append-only'); END;
+    CREATE TRIGGER IF NOT EXISTS audit_no_delete BEFORE DELETE ON audit_log
+        BEGIN SELECT RAISE(ABORT, 'audit_log is append-only'); END;
+";
+
+/// Sessions end after this long without a request...
+const IDLE_SECONDS: i64 = 60 * 60;
+/// ...and after this long in any case.
+const ABSOLUTE_SECONDS: i64 = 12 * 60 * 60;
+
+pub type TokenHash = [u8; 32];
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct User {
+    pub id: i64,
+    pub username: String,
+    pub password_hash: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct AuditEntry {
+    pub at: DateTime<Utc>,
+    pub username: String,
+    pub ip: String,
+    pub action: String,
+    pub outcome: String,
+    pub detail: String,
+}
+
+#[derive(Clone)]
+pub struct Store(Arc<Mutex<Connection>>);
+
+impl Store {
+    pub fn open(path: &Path) -> anyhow::Result<Self> {
+        let connection =
+            Connection::open(path).with_context(|| format!("opening database {}", path.display()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+        }
+        Self::init(connection)
+    }
+
+    pub fn in_memory() -> anyhow::Result<Self> {
+        Self::init(Connection::open_in_memory()?)
+    }
+
+    fn init(connection: Connection) -> anyhow::Result<Self> {
+        connection.execute_batch(SCHEMA).context("creating database schema")?;
+        Ok(Store(Arc::new(Mutex::new(connection))))
+    }
+
+    /// SQLite calls block, so they run outside the async worker threads.
+    async fn run<T: Send + 'static>(
+        &self,
+        f: impl FnOnce(&Connection) -> rusqlite::Result<T> + Send + 'static,
+    ) -> anyhow::Result<T> {
+        let connection = Arc::clone(&self.0);
+        tokio::task::spawn_blocking(move || {
+            let connection = connection.lock().unwrap_or_else(PoisonError::into_inner);
+            f(&connection)
+        })
+        .await?
+        .context("database error")
+    }
+
+    pub async fn add_user(&self, username: &str, password_hash: &str) -> anyhow::Result<()> {
+        let (username, hash) = (username.to_owned(), password_hash.to_owned());
+        self.run(move |db| {
+            db.execute(
+                "INSERT INTO users (username, password_hash, created_at) VALUES (?1, ?2, ?3)",
+                params![username, hash, Utc::now().timestamp()],
+            )
+        })
+        .await
+        .map(drop)
+    }
+
+    /// Changes a password and ends all of the user's sessions. False if unknown.
+    pub async fn set_password(&self, username: &str, password_hash: &str) -> anyhow::Result<bool> {
+        let (username, hash) = (username.to_owned(), password_hash.to_owned());
+        self.run(move |db| {
+            let tx = db.unchecked_transaction()?;
+            let changed = tx.execute(
+                "UPDATE users SET password_hash = ?2 WHERE username = ?1",
+                params![username, hash],
+            )?;
+            tx.execute(
+                "DELETE FROM sessions WHERE user_id = (SELECT id FROM users WHERE username = ?1)",
+                [&username],
+            )?;
+            tx.commit()?;
+            Ok(changed == 1)
+        })
+        .await
+    }
+
+    pub async fn find_user(&self, username: &str) -> anyhow::Result<Option<User>> {
+        let username = username.to_owned();
+        self.run(move |db| {
+            db.query_row(
+                "SELECT id, username, password_hash FROM users WHERE username = ?1",
+                [username],
+                |row| Ok(User { id: row.get(0)?, username: row.get(1)?, password_hash: row.get(2)? }),
+            )
+            .optional()
+        })
+        .await
+    }
+
+    pub async fn usernames(&self) -> anyhow::Result<Vec<String>> {
+        self.run(|db| {
+            db.prepare("SELECT username FROM users ORDER BY username")?
+                .query_map([], |row| row.get(0))?
+                .collect()
+        })
+        .await
+    }
+
+    pub async fn create_session(
+        &self,
+        token: TokenHash,
+        user_id: i64,
+        now: DateTime<Utc>,
+    ) -> anyhow::Result<()> {
+        let now = now.timestamp();
+        self.run(move |db| {
+            db.execute(
+                "DELETE FROM sessions WHERE last_seen <= ?1 OR created_at <= ?2",
+                params![now - IDLE_SECONDS, now - ABSOLUTE_SECONDS],
+            )?;
+            db.execute("INSERT INTO sessions VALUES (?1, ?2, ?3, ?3)", params![token, user_id, now])
+        })
+        .await
+        .map(drop)
+    }
+
+    /// The user behind a session token, if the session is still valid.
+    pub async fn session_username(
+        &self,
+        token: TokenHash,
+        now: DateTime<Utc>,
+    ) -> anyhow::Result<Option<String>> {
+        let now = now.timestamp();
+        self.run(move |db| {
+            let username = db
+                .query_row(
+                    "SELECT username FROM sessions JOIN users ON users.id = user_id
+                     WHERE token_hash = ?1 AND last_seen > ?2 AND sessions.created_at > ?3",
+                    params![token, now - IDLE_SECONDS, now - ABSOLUTE_SECONDS],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if username.is_some() {
+                // Once a minute is precise enough and avoids a write per request.
+                db.execute(
+                    "UPDATE sessions SET last_seen = ?2 WHERE token_hash = ?1 AND last_seen < ?2 - 60",
+                    params![token, now],
+                )?;
+            }
+            Ok(username)
+        })
+        .await
+    }
+
+    pub async fn delete_session(&self, token: TokenHash) -> anyhow::Result<()> {
+        self.run(move |db| db.execute("DELETE FROM sessions WHERE token_hash = ?1", [token])).await.map(drop)
+    }
+
+    /// Records an action. Callers must treat an error as a failure of the action
+    /// itself: what cannot be audited should not happen.
+    pub async fn audit(
+        &self,
+        username: &str,
+        ip: &str,
+        action: &'static str,
+        outcome: &'static str,
+        detail: Value,
+    ) -> anyhow::Result<()> {
+        let (username, ip) = (username.to_owned(), ip.to_owned());
+        self.run(move |db| {
+            db.execute(
+                "INSERT INTO audit_log (at, username, ip, action, outcome, detail)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![Utc::now().timestamp_millis(), username, ip, action, outcome, detail.to_string()],
+            )
+        })
+        .await
+        .map(drop)
+    }
+
+    /// Newest first.
+    pub async fn audit_entries(&self, limit: u32) -> anyhow::Result<Vec<AuditEntry>> {
+        self.run(move |db| {
+            db.prepare(
+                "SELECT at, username, ip, action, outcome, detail FROM audit_log ORDER BY id DESC LIMIT ?1",
+            )?
+            .query_map([limit], |row| {
+                Ok(AuditEntry {
+                    at: DateTime::from_timestamp_millis(row.get(0)?).unwrap_or_default(),
+                    username: row.get(1)?,
+                    ip: row.get(2)?,
+                    action: row.get(3)?,
+                    outcome: row.get(4)?,
+                    detail: row.get(5)?,
+                })
+            })?
+            .collect()
+        })
+        .await
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use chrono::Duration;
+    use serde_json::json;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn sessions_expire_when_idle_and_absolutely() {
+        let store = Store::in_memory().unwrap();
+        store.add_user("ana", "hash").await.unwrap();
+        let user = store.find_user("ANA").await.unwrap().unwrap();
+        let start = Utc::now();
+        let valid = async |at| store.session_username([1; 32], at).await.unwrap().is_some();
+
+        store.create_session([1; 32], user.id, start).await.unwrap();
+        assert!(valid(start + Duration::minutes(59)).await);
+        assert!(valid(start + Duration::minutes(118)).await, "activity extends the session");
+        assert!(!valid(start + Duration::minutes(179)).await, "an hour of silence ends it");
+
+        store.delete_session([1; 32]).await.unwrap();
+        store.create_session([1; 32], user.id, start).await.unwrap();
+        for minutes in (30..12 * 60).step_by(30) {
+            assert!(valid(start + Duration::minutes(minutes)).await);
+        }
+        assert!(!valid(start + Duration::hours(12)).await, "activity cannot extend it forever");
+    }
+
+    #[tokio::test]
+    async fn changing_the_password_ends_sessions() {
+        let store = Store::in_memory().unwrap();
+        store.add_user("ana", "old").await.unwrap();
+        let id = store.find_user("ana").await.unwrap().unwrap().id;
+        store.create_session([7; 32], id, Utc::now()).await.unwrap();
+        assert!(store.set_password("ana", "new").await.unwrap());
+        assert!(store.session_username([7; 32], Utc::now()).await.unwrap().is_none());
+        assert!(!store.set_password("nobody", "x").await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn the_audit_log_is_append_only() {
+        let store = Store::in_memory().unwrap();
+        store.audit("ana", "::1", "login", "success", json!({})).await.unwrap();
+        assert!(store.run(|db| db.execute("DELETE FROM audit_log", [])).await.is_err());
+        assert!(store.run(|db| db.execute("UPDATE audit_log SET username = 'x'", [])).await.is_err());
+        assert_eq!(store.audit_entries(10).await.unwrap().len(), 1);
+    }
+}

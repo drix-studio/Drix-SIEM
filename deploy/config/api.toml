@@ -1,0 +1,12 @@
+# /etc/siem/api.toml: web API configuration for a systemd install.
+listen = "0.0.0.0:8443"
+cert_file = "/etc/siem/tls/api.crt"
+key_file = "/etc/siem/tls/api.key"
+database = "/var/lib/siem-api/api.sqlite"
+web_dir = "/usr/share/siem/web"
+
+[clickhouse]
+url = "https://clickhouse.lab.example:8443"
+user = "siem_read"
+password_file = "/etc/siem/secrets/ch_read_password"
+ca_file = "/etc/siem/tls/ca.crt"

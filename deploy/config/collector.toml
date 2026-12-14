@@ -1,0 +1,42 @@
+# /etc/siem/collector.toml: collector configuration for a systemd install.
+
+# Time zone of the gateway. Classic syslog lines do not state one, so if this is
+# wrong, those events are off by whole hours.
+timezone = "Europe/Copenhagen"
+
+# Who may send logs. Narrow this to your gateway, switches and servers.
+allowed_senders = ["192.168.1.0/24"]
+
+udp_listen = "0.0.0.0:514"
+tcp_listen = "0.0.0.0:514"
+
+[tls]
+listen = "0.0.0.0:6514"
+cert_file = "/etc/siem/tls/collector.crt"
+key_file = "/etc/siem/tls/collector.key"
+# Require client certificates (recommended for servers you control):
+# client_ca_file = "/etc/siem/tls/ca.crt"
+
+# Optional; these are the defaults.
+[limits]
+events_per_second = 2000 # per sender
+burst = 10000
+max_message_bytes = 65536
+max_connections = 256
+idle_timeout_seconds = 600
+queue_length = 20000
+
+[batch]
+max_events = 10000
+max_bytes = 8388608
+max_delay_ms = 1000
+
+[spool]
+dir = "/var/lib/siem-collector/spool"
+max_bytes = 5_368_709_120 # 5 GiB
+
+[clickhouse]
+url = "https://clickhouse.lab.example:8443"
+user = "siem_ingest"
+password_file = "/etc/siem/secrets/ch_ingest_password"
+ca_file = "/etc/siem/tls/ca.crt"

@@ -1,0 +1,39 @@
+[package]
+name = "siem-api"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+anyhow = "1.0.105"
+argon2 = "0.6.0"
+axum = "0.8.9"
+axum-server = { version = "0.9.2", default-features = false, features = ["tls-rustls-no-provider"] }
+base64 = "0.23.1"
+chrono = { version = "0.4.46", default-features = false, features = ["std", "clock", "serde"] }
+clap = { version = "4.6.10", features = ["derive"] }
+getrandom = "0.4.4"
+rpassword = "7.5.5"
+rusqlite = { version = "0.44.0", features = ["bundled"] }
+rustls = { version = "0.23.49", default-features = false, features = ["aws-lc-rs", "tls12", "logging", "std"] }
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+sha2 = "0.11.3"
+siem-clickhouse = { version = "0.1.0", path = "../siem-clickhouse" }
+siem-schema = { version = "0.1.0", path = "../siem-schema" }
+thiserror = "2.0.21"
+tokio = { version = "1.54.2", features = ["macros", "rt-multi-thread", "sync", "time", "signal", "fs"] }
+toml = "1.2.3"
+tower-http = { version = "0.7.1", features = ["fs", "trace", "set-header", "timeout", "limit"] }
+tracing = "0.1.44"
+tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
+uuid = { version = "1.29.3", features = ["serde"] }
+
+[dev-dependencies]
+http-body-util = "0.1.5"
+tempfile = "3.27.0"
+tower = { version = "0.5.3", features = ["util"] }

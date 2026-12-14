@@ -1,0 +1,29 @@
+# Collector configuration for docker-compose. Paths are inside the container.
+# For a systemd install see collector.toml.
+
+# Time zone of the gateway. Classic syslog lines do not state one, so if this is
+# wrong, those events are off by whole hours.
+timezone = "Europe/Copenhagen"
+
+# Who may send logs. Docker Desktop (Mac/Windows) hides real source addresses
+# behind its own private ones, so this only becomes meaningful on a Linux host.
+allowed_senders = ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "127.0.0.0/8"]
+
+# Unprivileged ports inside the container; compose maps 514 and 6514 to them.
+udp_listen = "0.0.0.0:5514"
+tcp_listen = "0.0.0.0:5514"
+
+[tls]
+listen = "0.0.0.0:6514"
+cert_file = "/run/secrets/collector_crt"
+key_file = "/run/secrets/collector_key"
+
+[spool]
+dir = "/var/lib/siem/spool"
+max_bytes = 2_147_483_648 # 2 GiB
+
+[clickhouse]
+url = "https://clickhouse:8443"
+user = "siem_ingest"
+password_file = "/run/secrets/ch_ingest_password"
+ca_file = "/run/secrets/ca_crt"

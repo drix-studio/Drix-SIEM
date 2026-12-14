@@ -1,0 +1,39 @@
+[package]
+name = "siem-collector"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+anyhow = "1.0.105"
+bytes = "1.12.2"
+chrono = { version = "0.4.46", default-features = false, features = ["std", "clock"] }
+chrono-tz = { version = "0.10.4", features = ["serde"] }
+clap = { version = "4.6.10", features = ["derive"] }
+futures-util = "0.3.34"
+ipnet = { version = "2.12.3", features = ["serde"] }
+rustls-pki-types = "1.16.0"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+siem-clickhouse = { version = "0.1.0", path = "../siem-clickhouse" }
+siem-parser = { version = "0.1.0", path = "../siem-parser" }
+siem-schema = { version = "0.1.0", path = "../siem-schema" }
+socket2 = "0.6.7"
+thiserror = "2.0.21"
+tokio = { version = "1.54.2", features = ["macros", "rt-multi-thread", "net", "io-util", "sync", "time", "signal", "fs"] }
+tokio-rustls = { version = "0.26.6", default-features = false, features = ["aws-lc-rs", "tls12", "logging"] }
+tokio-util = { version = "0.7.20", features = ["codec", "rt"] }
+toml = "1.2.3"
+tracing = "0.1.44"
+tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
+uuid = { version = "1.29.3", features = ["v7"] }
+
+[dev-dependencies]
+axum = "0.8.9"
+proptest = "1.12.0"
+rcgen = "0.14.12"
+tempfile = "3.27.0"

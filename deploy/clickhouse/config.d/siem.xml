@@ -1,0 +1,33 @@
+<clickhouse>
+    <!-- TLS only: remove every plaintext port the default configuration opens. -->
+    <http_port remove="1"/>
+    <tcp_port remove="1"/>
+    <mysql_port remove="1"/>
+    <postgresql_port remove="1"/>
+    <interserver_http_port remove="1"/>
+    <https_port>8443</https_port>
+    <tcp_port_secure>9440</tcp_port_secure>
+
+    <openSSL>
+        <server>
+            <certificateFile>/run/secrets/clickhouse_crt</certificateFile>
+            <privateKeyFile>/run/secrets/clickhouse_key</privateKeyFile>
+            <dhParamsFile remove="1"/>
+            <!-- Clients log in with a password, not with a certificate. -->
+            <verificationMode>none</verificationMode>
+            <disableProtocols>sslv2,sslv3,tlsv1,tlsv1_1</disableProtocols>
+            <preferServerCiphers>true</preferServerCiphers>
+        </server>
+    </openSSL>
+
+    <!-- ClickHouse's own diagnostics can outgrow our data on a small server. -->
+    <trace_log remove="1"/>
+    <text_log remove="1"/>
+    <metric_log remove="1"/>
+    <latency_log remove="1"/>
+    <asynchronous_metric_log remove="1"/>
+    <processors_profile_log remove="1"/>
+    <query_log>
+        <ttl>event_date + INTERVAL 14 DAY DELETE</ttl>
+    </query_log>
+</clickhouse>
