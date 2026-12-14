@@ -11,7 +11,7 @@ use serde_json::json;
 use siem_api::app::{AppState, router};
 use siem_api::auth::{hash_password, validate_username};
 use siem_api::config::Config;
-use siem_api::store::Store;
+use siem_api::store::{AuditFilter, Store};
 use siem_clickhouse::ClickHouse;
 use tokio::signal::unix::{SignalKind, signal};
 use tracing_subscriber::EnvFilter;
@@ -65,7 +65,7 @@ async fn main() -> anyhow::Result<()> {
         Command::Run => run(config, store).await,
         Command::User(command) => manage_users(command, &store).await,
         Command::Audit { limit } => {
-            for e in store.audit_entries(limit).await? {
+            for e in store.audit_entries(AuditFilter::newest(limit)).await? {
                 // {:?} escapes control characters, so a hostile search text cannot
                 // send escape sequences to the terminal.
                 println!(
@@ -127,7 +127,7 @@ async fn manage_users(command: UserCommand, store: &Store) -> anyhow::Result<()>
             println!("created user {username}");
         }
         UserCommand::Passwd { username } => {
-            if !store.set_password(&username, &hash_password(&read_password()?)?).await? {
+            if !store.set_password(&username, &hash_password(&read_password()?)?, None).await? {
                 bail!("no such user: {username}");
             }
             audit("user.passwd", &username).await?;

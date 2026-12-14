@@ -61,14 +61,37 @@ pub struct User {
     pub password_hash: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Session {
+    pub created_at: DateTime<Utc>,
+    pub last_seen: DateTime<Utc>,
+    /// The session that is asking.
+    pub current: bool,
+}
+
 #[derive(Debug, Clone)]
 pub struct AuditEntry {
+    pub id: i64,
     pub at: DateTime<Utc>,
     pub username: String,
     pub ip: String,
     pub action: String,
     pub outcome: String,
     pub detail: String,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct AuditFilter {
+    pub limit: u32,
+    pub before: Option<i64>,
+    pub username: Option<String>,
+    pub action: Option<String>,
+}
+
+impl AuditFilter {
+    pub fn newest(limit: u32) -> Self {
+        AuditFilter { limit, ..Self::default() }
+    }
 }
 
 #[derive(Clone)]
@@ -121,8 +144,14 @@ impl Store {
         .map(drop)
     }
 
-    /// Changes a password and ends all of the user's sessions. False if unknown.
-    pub async fn set_password(&self, username: &str, password_hash: &str) -> anyhow::Result<bool> {
+    /// Changes a password and ends the user's sessions, except `keep`: whoever knew
+    /// the old password must not stay logged in. False if the user is unknown.
+    pub async fn set_password(
+        &self,
+        username: &str,
+        password_hash: &str,
+        keep: Option<TokenHash>,
+    ) -> anyhow::Result<bool> {
         let (username, hash) = (username.to_owned(), password_hash.to_owned());
         self.run(move |db| {
             let tx = db.unchecked_transaction()?;
@@ -131,8 +160,9 @@ impl Store {
                 params![username, hash],
             )?;
             tx.execute(
-                "DELETE FROM sessions WHERE user_id = (SELECT id FROM users WHERE username = ?1)",
-                [&username],
+                "DELETE FROM sessions WHERE user_id = (SELECT id FROM users WHERE username = ?1)
+                 AND token_hash IS NOT ?2",
+                params![&username, keep],
             )?;
             tx.commit()?;
             Ok(changed == 1)
@@ -208,6 +238,46 @@ impl Store {
         .await
     }
 
+    /// The user's valid sessions, most recently used first.
+    pub async fn sessions(
+        &self,
+        username: &str,
+        current: TokenHash,
+        now: DateTime<Utc>,
+    ) -> anyhow::Result<Vec<Session>> {
+        let (username, now) = (username.to_owned(), now.timestamp());
+        self.run(move |db| {
+            db.prepare(
+                "SELECT sessions.created_at, last_seen, token_hash = ?2
+                 FROM sessions JOIN users ON users.id = user_id
+                 WHERE username = ?1 AND last_seen > ?3 AND sessions.created_at > ?4
+                 ORDER BY last_seen DESC",
+            )?
+            .query_map(params![username, current, now - IDLE_SECONDS, now - ABSOLUTE_SECONDS], |row| {
+                Ok(Session {
+                    created_at: DateTime::from_timestamp(row.get(0)?, 0).unwrap_or_default(),
+                    last_seen: DateTime::from_timestamp(row.get(1)?, 0).unwrap_or_default(),
+                    current: row.get(2)?,
+                })
+            })?
+            .collect()
+        })
+        .await
+    }
+
+    /// Ends all of the user's sessions but one. Returns how many ended.
+    pub async fn end_other_sessions(&self, username: &str, keep: TokenHash) -> anyhow::Result<usize> {
+        let username = username.to_owned();
+        self.run(move |db| {
+            db.execute(
+                "DELETE FROM sessions WHERE token_hash != ?2
+                 AND user_id = (SELECT id FROM users WHERE username = ?1)",
+                params![username, keep],
+            )
+        })
+        .await
+    }
+
     pub async fn delete_session(&self, token: TokenHash) -> anyhow::Result<()> {
         self.run(move |db| db.execute("DELETE FROM sessions WHERE token_hash = ?1", [token])).await.map(drop)
     }
@@ -234,20 +304,24 @@ impl Store {
         .map(drop)
     }
 
-    /// Newest first.
-    pub async fn audit_entries(&self, limit: u32) -> anyhow::Result<Vec<AuditEntry>> {
+    /// Newest first. Every filter is optional; `before` continues from an entry's id.
+    pub async fn audit_entries(&self, filter: AuditFilter) -> anyhow::Result<Vec<AuditEntry>> {
         self.run(move |db| {
             db.prepare(
-                "SELECT at, username, ip, action, outcome, detail FROM audit_log ORDER BY id DESC LIMIT ?1",
+                "SELECT id, at, username, ip, action, outcome, detail FROM audit_log
+                 WHERE (?2 IS NULL OR id < ?2) AND (?3 IS NULL OR username = ?3 COLLATE NOCASE)
+                   AND (?4 IS NULL OR action = ?4)
+                 ORDER BY id DESC LIMIT ?1",
             )?
-            .query_map([limit], |row| {
+            .query_map(params![filter.limit, filter.before, filter.username, filter.action], |row| {
                 Ok(AuditEntry {
-                    at: DateTime::from_timestamp_millis(row.get(0)?).unwrap_or_default(),
-                    username: row.get(1)?,
-                    ip: row.get(2)?,
-                    action: row.get(3)?,
-                    outcome: row.get(4)?,
-                    detail: row.get(5)?,
+                    id: row.get(0)?,
+                    at: DateTime::from_timestamp_millis(row.get(1)?).unwrap_or_default(),
+                    username: row.get(2)?,
+                    ip: row.get(3)?,
+                    action: row.get(4)?,
+                    outcome: row.get(5)?,
+                    detail: row.get(6)?,
                 })
             })?
             .collect()
@@ -290,10 +364,16 @@ mod tests {
         let store = Store::in_memory().unwrap();
         store.add_user("ana", "old").await.unwrap();
         let id = store.find_user("ana").await.unwrap().unwrap().id;
-        store.create_session([7; 32], id, Utc::now()).await.unwrap();
-        assert!(store.set_password("ana", "new").await.unwrap());
-        assert!(store.session_username([7; 32], Utc::now()).await.unwrap().is_none());
-        assert!(!store.set_password("nobody", "x").await.unwrap());
+        let now = Utc::now();
+        for token in [[7; 32], [8; 32]] {
+            store.create_session(token, id, now).await.unwrap();
+        }
+        assert!(store.set_password("ana", "new", Some([8; 32])).await.unwrap());
+        assert!(store.session_username([7; 32], now).await.unwrap().is_none());
+        assert!(store.session_username([8; 32], now).await.unwrap().is_some());
+        assert!(store.set_password("ana", "newer", None).await.unwrap());
+        assert!(store.sessions("ana", [8; 32], now).await.unwrap().is_empty());
+        assert!(!store.set_password("nobody", "x", None).await.unwrap());
     }
 
     #[tokio::test]
@@ -302,6 +382,6 @@ mod tests {
         store.audit("ana", "::1", "login", "success", json!({})).await.unwrap();
         assert!(store.run(|db| db.execute("DELETE FROM audit_log", [])).await.is_err());
         assert!(store.run(|db| db.execute("UPDATE audit_log SET username = 'x'", [])).await.is_err());
-        assert_eq!(store.audit_entries(10).await.unwrap().len(), 1);
+        assert_eq!(store.audit_entries(AuditFilter::newest(10)).await.unwrap().len(), 1);
     }
 }

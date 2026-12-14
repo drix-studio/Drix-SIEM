@@ -17,10 +17,13 @@ use siem_clickhouse::ClickHouse;
 use tower_http::services::{ServeDir, ServeFile};
 use tower_http::timeout::TimeoutLayer;
 
+use crate::account;
+use crate::audit;
 use crate::auth::{self, Hasher, Throttle};
 use crate::error::ApiError;
 use crate::search;
 use crate::store::Store;
+use crate::summary;
 
 pub struct AppState {
     pub store: Store,
@@ -40,7 +43,12 @@ pub fn router(state: Arc<AppState>, web_dir: &Path) -> Router {
         .route("/auth/login", post(auth::login))
         .route("/auth/logout", post(auth::logout))
         .route("/auth/me", get(auth::me))
+        .route("/account/password", post(account::change_password))
+        .route("/account/sessions", get(account::sessions))
+        .route("/account/sessions/end-others", post(account::end_other_sessions))
+        .route("/audit", get(audit::list))
         .route("/events", get(search::search))
+        .route("/events/summary", get(summary::summary))
         .fallback(async || ApiError::NotFound)
         .layer(middleware::from_fn(require_custom_header))
         .layer(DefaultBodyLimit::max(16 * 1024))

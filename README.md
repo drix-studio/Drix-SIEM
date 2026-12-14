@@ -3,8 +3,8 @@
 A SIEM built from scratch as a learning project: Rust for collection and the API,
 ClickHouse for storage, React for the interface.
 
-**Status: Phase 1.** It receives syslog, normalises it, stores it and lets you search
-it. There are no detection rules or alerts yet.
+**Status: Phase 1.** It receives syslog, normalises it, stores it, and has an overview
+dashboard and a search page. There are no detection rules or alerts yet.
 
 ```
  UniFi gateway ──UDP/TCP 514──┐
@@ -83,7 +83,7 @@ matching parser keeps its raw text and gets a `parse_status`:
 - `partial`: valid syslog, but the message format is unknown
 - `unparsed`: not recognised as syslog
 
-Filter on **Parsing** to see what still needs a parser. To try parser changes on real
+Open **Not fully understood** on the overview to see what still needs a parser. To try parser changes on real
 lines, without storing anything:
 
 ```sh
@@ -93,6 +93,23 @@ cargo run -p siem-collector -- parse --timezone Europe/Copenhagen < lines.log
 Then add the line to `crates/siem-parser/tests/samples/unifi.log` as a test. Remove real
 names and public addresses first.
 
+## Using the web page
+
+- **Overview** shows the period as a whole. Everything on it is a link to the events
+  behind it. Click a column in the chart, or drag across several, to zoom in.
+- **Events** searches. Type text, filters or both: `failed ip:203.0.113.5 port:22`. The
+  filter names are `ip`, `port`, `host`, `user`, `type`, `category`, `action`, `severity`,
+  `source` and `parsing`. Use quotes for spaces: `host:"Office UDM Pro"`.
+- In an event's details, every underlined value starts a search for it.
+- **Cmd+K** (Ctrl+K) opens a menu to go to a page or look up an address, port or user.
+- **Audit log** shows who logged in and searched for what. There are no roles yet: every
+  account can see everything.
+- **Settings** has the theme, your password and your other sessions.
+- The address bar always contains the complete search, so it can be bookmarked or shared.
+- Red, orange and yellow always mean severity. Blue marks what you can act on.
+- Pages do not refresh by themselves: each load is recorded in the audit log, and
+  automatic requests would keep an unattended session logged in.
+
 ## Layout
 
 | Path | Contents |
@@ -101,8 +118,8 @@ names and public addresses first.
 | `crates/siem-parser` | Syslog, CEF, netfilter and normalisation. No I/O. |
 | `crates/siem-clickhouse` | Small HTTPS client shared by both services |
 | `crates/siem-collector` | Listeners, rate limiting, batching, disk spool |
-| `crates/siem-api` | Login, sessions, audit log, search. Serves the frontend. |
-| `web` | React, Vite, Tailwind, shadcn/ui |
+| `crates/siem-api` | Login, sessions, audit log, search, dashboard figures. Serves the frontend. |
+| `web` | React, Vite, Tailwind, shadcn/ui. One folder per page in `src/features`; colours and sizes in `src/index.css`. |
 | `deploy` | ClickHouse schema and users, service configuration, systemd units |
 | `fuzz` | Fuzz targets for the parsers |
 

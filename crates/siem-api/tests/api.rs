@@ -13,7 +13,7 @@ use http_body_util::BodyExt;
 use serde_json::{Value, json};
 use siem_api::app::{AppState, router};
 use siem_api::auth::hash_password;
-use siem_api::store::Store;
+use siem_api::store::{AuditFilter, Store};
 use siem_clickhouse::ClickHouse;
 use tower::ServiceExt;
 
@@ -39,12 +39,34 @@ fn row(n: u32) -> Value {
     })
 }
 
+/// Canned results, chosen by what the query asks for.
+fn answer(sql: &str) -> String {
+    let rows = if sql.contains("AS level") {
+        vec![
+            json!({ "time": 1_797_000_000_000_i64, "level": 2, "events": 7 }),
+            json!({ "time": 1_797_000_000_000_i64, "level": 5, "events": 1 }),
+            json!({ "time": 1_797_000_900_000_i64, "level": 2, "events": 3 }),
+        ]
+    } else if sql.contains("arrayJoin") {
+        vec![
+            json!({ "facet": "src_ip", "value": "::ffff:1.2.3.4", "events": 9, "last_seen": 1_797_000_000_000_i64 }),
+            json!({ "facet": "host", "value": "gw", "events": 11, "last_seen": 1_797_000_000_000_i64 }),
+        ]
+    } else if sql.contains("uniqExact") {
+        vec![json!({ "total": 11, "blocked": 4, "high": 1, "hosts": 1, "unrecognised": 0, "complete": 0 })]
+    } else {
+        (0..3).map(row).collect()
+    };
+    rows.iter().map(|row| row.to_string() + "\n").collect()
+}
+
 async fn api() -> Api {
     let queries = Arc::new(Mutex::new(Vec::new()));
     let log = Arc::clone(&queries);
     let stub = Router::new().fallback(move |sql: String| {
+        let answer = answer(&sql);
         log.lock().unwrap().push(sql);
-        async { (0..3).map(|n| row(n).to_string() + "\n").collect::<String>() }
+        async { answer }
     });
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
@@ -74,12 +96,15 @@ impl Api {
     async fn get(&self, path: &str, cookie: &str) -> Response<Body> {
         self.send(Request::get(path).header(header::COOKIE, cookie).body(Body::empty()).unwrap()).await
     }
-    async fn login(&self, username: &str, password: &str) -> Response<Body> {
-        let body = json!({ "username": username, "password": password }).to_string();
-        let request = Request::post("/api/auth/login")
+    async fn post(&self, path: &str, cookie: &str, body: Value) -> Response<Body> {
+        let request = Request::post(path)
             .header(header::CONTENT_TYPE, "application/json")
+            .header(header::COOKIE, cookie)
             .header("x-siem-request", "1");
-        self.send(request.body(Body::from(body)).unwrap()).await
+        self.send(request.body(Body::from(body.to_string())).unwrap()).await
+    }
+    async fn login(&self, username: &str, password: &str) -> Response<Body> {
+        self.post("/api/auth/login", "", json!({ "username": username, "password": password })).await
     }
     /// Logs in and returns the cookie to send.
     async fn session(&self) -> String {
@@ -100,7 +125,14 @@ async fn body(response: Response<Body>) -> Value {
 #[tokio::test]
 async fn everything_needs_a_session() {
     let api = api().await;
-    for path in [format!("/api/events?{RANGE}"), "/api/auth/me".into()] {
+    let paths = [
+        format!("/api/events?{RANGE}"),
+        format!("/api/events/summary?{RANGE}"),
+        "/api/auth/me".into(),
+        "/api/audit".into(),
+        "/api/account/sessions".into(),
+    ];
+    for path in paths {
         for cookie in ["", "__Host-siem=", "__Host-siem=forged", "other=1"] {
             assert_eq!(api.get(&path, cookie).await.status(), StatusCode::UNAUTHORIZED);
         }
@@ -130,7 +162,7 @@ async fn wrong_password_and_unknown_user_look_the_same_and_are_audited() {
     assert_eq!((wrong.status(), unknown.status()), (StatusCode::UNAUTHORIZED, StatusCode::UNAUTHORIZED));
     assert_eq!(body(wrong).await, body(unknown).await);
 
-    let log = api.store.audit_entries(10).await.unwrap();
+    let log = api.store.audit_entries(AuditFilter::newest(10)).await.unwrap();
     assert_eq!(log.len(), 2);
     assert_eq!((log[0].username.as_str(), log[0].outcome.as_str()), ("bob", "failure"));
     assert_eq!(log[0].ip, "10.0.0.7");
@@ -145,7 +177,7 @@ async fn brute_force_is_throttled_even_with_the_right_password() {
     for _ in 0..3 {
         assert_eq!(api.login("ana", PASSWORD).await.status(), StatusCode::TOO_MANY_REQUESTS);
     }
-    let log = api.store.audit_entries(50).await.unwrap();
+    let log = api.store.audit_entries(AuditFilter::newest(50)).await.unwrap();
     assert_eq!(log.len(), 6, "only the first throttled attempt is audited");
 }
 
@@ -166,9 +198,30 @@ async fn search_pages_converts_and_audits() {
     assert_eq!(result["next_cursor"], Value::Null);
     assert!(api.queries.lock().unwrap()[1].contains("cursor_ms"));
 
-    let entry = &api.store.audit_entries(2).await.unwrap()[1];
+    let entry = &api.store.audit_entries(AuditFilter::newest(2)).await.unwrap()[1];
     assert_eq!(entry.action, "events.search");
     assert!(entry.detail.contains("1.2.3.4"));
+}
+
+#[tokio::test]
+async fn summary_describes_the_same_filters_and_is_audited() {
+    let api = api().await;
+    let cookie = api.session().await;
+    let response = api.get(&format!("/api/events/summary?{RANGE}&port=22"), &cookie).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let summary = body(response).await;
+    // A day in at most 120 steps.
+    assert_eq!(summary["step_ms"], 15 * 60 * 1000);
+    assert_eq!(summary["buckets"][0], json!({ "time": 1_797_000_000_000_i64, "counts": [0, 7, 0, 0, 1] }));
+    assert_eq!(summary["buckets"].as_array().unwrap().len(), 2);
+    assert_eq!(summary["figures"]["blocked"], 4);
+    assert_eq!(summary["previous"], Value::Null, "no comparison with a period we have no data for");
+    assert_eq!(summary["facets"]["src_ip"][0]["value"], "1.2.3.4");
+    assert!(api.queries.lock().unwrap().iter().all(|sql| sql.contains("dst_port = {port:UInt16}")));
+    assert_eq!(api.store.audit_entries(AuditFilter::newest(1)).await.unwrap()[0].action, "events.summary");
+
+    let paged = api.get(&format!("/api/events/summary?{RANGE}&limit=5"), &cookie).await;
+    assert_eq!(paged.status(), StatusCode::BAD_REQUEST);
 }
 
 #[tokio::test]
@@ -193,4 +246,81 @@ async fn serves_the_frontend_with_security_headers() {
     }
     assert_eq!(api.get("/api/nope", "").await.status(), StatusCode::NOT_FOUND);
     assert_ne!(api.get("/../pw", "").await.into_body().collect().await.unwrap().to_bytes(), "x");
+}
+
+#[tokio::test]
+async fn changing_the_password_needs_the_old_one_and_ends_other_sessions() {
+    let api = api().await;
+    let (here, elsewhere) = (api.session().await, api.session().await);
+    let change = async |current: &str, new: &str| {
+        api.post("/api/account/password", &here, json!({ "current": current, "new": new })).await
+    };
+    assert_eq!(change("wrong password", "a brand new password").await.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(change(PASSWORD, "short").await.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(api.get("/api/auth/me", &elsewhere).await.status(), StatusCode::OK);
+
+    assert_eq!(change(PASSWORD, "a brand new password").await.status(), StatusCode::NO_CONTENT);
+    assert_eq!(api.get("/api/auth/me", &here).await.status(), StatusCode::OK);
+    assert_eq!(api.get("/api/auth/me", &elsewhere).await.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(api.login("ana", PASSWORD).await.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(api.login("ana", "a brand new password").await.status(), StatusCode::OK);
+
+    let log = api.store.audit_entries(AuditFilter::newest(50)).await.unwrap();
+    let changes: Vec<_> =
+        log.iter().filter(|e| e.action == "password.change").map(|e| e.outcome.as_str()).collect();
+    assert_eq!(changes, ["success", "failure"]);
+    assert!(log.iter().all(|e| !e.detail.contains("password")), "passwords never reach the log");
+}
+
+#[tokio::test]
+async fn a_stolen_session_cannot_guess_the_password() {
+    let api = api().await;
+    let cookie = api.session().await;
+    let guess = json!({ "current": "wrong password", "new": "a brand new password" });
+    for _ in 0..5 {
+        let status = api.post("/api/account/password", &cookie, guess.clone()).await.status();
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+    }
+    let blocked = api.post("/api/account/password", &cookie, guess).await;
+    assert_eq!(blocked.status(), StatusCode::TOO_MANY_REQUESTS);
+}
+
+#[tokio::test]
+async fn lists_and_ends_sessions() {
+    let api = api().await;
+    let (here, elsewhere) = (api.session().await, api.session().await);
+    let list = body(api.get("/api/account/sessions", &here).await).await;
+    let list = list.as_array().unwrap();
+    assert_eq!(list.len(), 2);
+    assert_eq!(list.iter().filter(|s| s["current"] == true).count(), 1);
+
+    let ended = api.post("/api/account/sessions/end-others", &here, json!({})).await;
+    assert_eq!(body(ended).await, json!({ "ended": 1 }));
+    assert_eq!(api.get("/api/auth/me", &elsewhere).await.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(api.get("/api/auth/me", &here).await.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn the_audit_log_can_be_filtered_and_paged() {
+    let api = api().await;
+    api.login("bob", "wrong password").await;
+    let cookie = api.session().await;
+    let get = async |query: &str| body(api.get(&format!("/api/audit{query}"), &cookie).await).await;
+
+    let failed = get("?user=BOB").await;
+    assert_eq!(failed["entries"][0]["outcome"], "failure");
+    assert_eq!(failed["entries"][0]["ip"], "10.0.0.7");
+    assert_eq!(failed["next_before"], Value::Null);
+
+    // Looking at the log is logged, but not once per page.
+    let first = get("?limit=1").await;
+    assert_eq!(first["entries"][0]["action"], "audit.view");
+    let before = first["next_before"].as_i64().unwrap();
+    let second = get(&format!("?limit=1&before={before}")).await;
+    assert_eq!(second["entries"][0]["id"].as_i64().unwrap(), before - 1);
+
+    let logins = get("?action=login").await;
+    assert_eq!(logins["entries"].as_array().unwrap().len(), 2);
+    let bad = api.get("/api/audit?limit=1000", &cookie).await;
+    assert_eq!(bad.status(), StatusCode::BAD_REQUEST);
 }

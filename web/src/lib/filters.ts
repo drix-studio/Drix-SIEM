@@ -16,37 +16,55 @@ export type RelativeRange = keyof typeof RANGES
 /** Everything except time. The names match the API's query parameters. */
 export const FIELDS = [
   'q',
+  'min_severity',
+  'category',
+  'action',
+  'event_type',
   'ip',
+  'port',
   'host',
   'user',
   'source_type',
-  'category',
-  'action',
-  'min_severity',
   'parse_status',
 ] as const
 
 export type Field = (typeof FIELDS)[number]
 
+/** What can be typed in the search box as `name:value`, and the label shown. */
+export const FIELD_NAMES: Record<Exclude<Field, 'q'>, { key: string; label: string }> = {
+  min_severity: { key: 'severity', label: 'Severity from' },
+  category: { key: 'category', label: 'Category' },
+  action: { key: 'action', label: 'Action' },
+  event_type: { key: 'type', label: 'Event type' },
+  ip: { key: 'ip', label: 'Address' },
+  port: { key: 'port', label: 'Port' },
+  host: { key: 'host', label: 'Host' },
+  user: { key: 'user', label: 'User' },
+  source_type: { key: 'source', label: 'Source type' },
+  parse_status: { key: 'parsing', label: 'Parsing' },
+}
+
 export interface Filters extends Record<Field, string> {
   range: RelativeRange | 'custom'
-  /** `datetime-local` values in the browser's time zone; used when range is custom. */
+  /** ISO 8601, used when range is custom. UTC, so a shared link means the same everywhere. */
   from: string
   to: string
 }
 
 export const DEFAULT_FILTERS: Filters = {
-  range: '1h',
+  range: '24h',
   from: '',
   to: '',
   q: '',
+  min_severity: '',
+  category: '',
+  action: '',
+  event_type: '',
   ip: '',
+  port: '',
   host: '',
   user: '',
   source_type: '',
-  category: '',
-  action: '',
-  min_severity: '',
   parse_status: '',
 }
 
@@ -68,6 +86,11 @@ export function toUrl(filters: Filters): string {
   return `?${params}`
 }
 
+/** Only the time range, for links that start from a clean search. */
+export function timeOnly({ range, from, to }: Filters): Filters {
+  return { ...DEFAULT_FILTERS, range, from, to }
+}
+
 /**
  * Builds the API query, or returns an error message for the user.
  *
@@ -86,6 +109,10 @@ export function toQuery(filters: Filters, now: Date): URLSearchParams | string {
     to = now
     from = new Date(now.getTime() - RANGES[filters.range].minutes * 60_000)
   }
+  if (filters.port && !(/^\d{1,5}$/.test(filters.port) && Number(filters.port) <= 65535)) {
+    return `“${filters.port}” is not a port number.`
+  }
+  if (filters.ip && !/^[0-9a-f.:]+$/i.test(filters.ip)) return `“${filters.ip}” is not an IP address.`
   const params = new URLSearchParams({ from: from.toISOString(), to: to.toISOString() })
   for (const key of FIELDS) {
     const value = filters[key].trim()
@@ -94,7 +121,24 @@ export function toQuery(filters: Filters, now: Date): URLSearchParams | string {
   return params
 }
 
-/** A Date as the value of a `datetime-local` input, in local time. */
+/**
+ * Splits what was typed in the search box into filters and free text:
+ * `port:22 user:"anna b" failed` gives port, user, and the text "failed".
+ * Unknown names stay text, so searching for `error:timeout` just works.
+ */
+export function parseSearch(input: string): Partial<Record<Field, string>> {
+  const found: Partial<Record<Field, string>> = {}
+  const text = input.replace(/(^|\s)([a-z]+):(?:"([^"]*)"|(\S+))/gi, (match, space: string, name: string, quoted, plain) => {
+    const entry = Object.entries(FIELD_NAMES).find(([, { key }]) => key === name.toLowerCase())
+    if (!entry) return match
+    found[entry[0] as Field] = (quoted ?? plain) as string
+    return space
+  })
+  const q = text.trim().replace(/\s+/g, ' ')
+  return q ? { ...found, q } : found
+}
+
+/** A time as the value of a `datetime-local` input, in local time. */
 export function toLocalInput(date: Date): string {
   const pad = (n: number) => String(n).padStart(2, '0')
   return (

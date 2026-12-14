@@ -1,4 +1,7 @@
 //! Event search: validates the filters, builds the query, pages the result.
+//!
+//! The filters are shared with [`crate::summary`], so charts and lists always
+//! describe the same events.
 
 use std::collections::BTreeMap;
 use std::net::IpAddr;
@@ -19,8 +22,10 @@ use crate::error::ApiError;
 const DEFAULT_LIMIT: u32 = 100;
 const MAX_LIMIT: u32 = 500;
 const MAX_TEXT: usize = 256;
+/// For `parse_status`: everything that is not fully parsed.
+const INCOMPLETE: &str = "incomplete";
 
-/// Query string of `GET /api/events`.
+/// Query string of `GET /api/events` and `GET /api/events/summary`.
 #[derive(Debug, Clone, Deserialize, Serialize)]
 // A misspelt filter must be an error. Ignoring it would return too many results
 // and look as if the filter had matched everything.
@@ -36,6 +41,11 @@ pub struct SearchParams {
     /// Matches source or destination.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ip: Option<IpAddr>,
+    /// Destination port.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub port: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub event_type: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub host: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -134,30 +144,31 @@ struct SearchQuery {
     limit: usize,
 }
 
+/// The WHERE clause for a set of filters, with its parameter values.
+#[derive(Debug)]
+pub struct Where {
+    pub sql: String,
+    pub params: Vec<(&'static str, String)>,
+}
+
 /// User input only ever goes into `params`. The SQL text is assembled from string
-/// literals in this function, which is what rules out SQL injection.
-fn build(p: &SearchParams) -> Result<SearchQuery, ApiError> {
+/// literals in this module, which is what rules out SQL injection.
+pub fn filters(p: &SearchParams) -> Result<Where, ApiError> {
     let bad = |text: &str| Err(ApiError::BadRequest(text.to_owned()));
     if p.from >= p.to {
         return bad("'from' must be before 'to'");
     }
-    if [&p.q, &p.host, &p.user, &p.source_type].into_iter().flatten().any(|t| t.len() > MAX_TEXT) {
+    let texts = [&p.q, &p.host, &p.user, &p.source_type, &p.event_type];
+    if texts.into_iter().flatten().any(|t| t.len() > MAX_TEXT) {
         return bad("filter text is too long");
-    }
-    let limit = p.limit.unwrap_or(DEFAULT_LIMIT);
-    if !(1..=MAX_LIMIT).contains(&limit) {
-        return bad("'limit' must be between 1 and 500");
     }
 
     let mut conditions = vec![
         "timestamp >= fromUnixTimestamp64Milli({from:Int64}, 'UTC')",
         "timestamp < fromUnixTimestamp64Milli({to:Int64}, 'UTC')",
     ];
-    let mut params = vec![
-        ("from", p.from.timestamp_millis().to_string()),
-        ("to", p.to.timestamp_millis().to_string()),
-        ("limit", (limit + 1).to_string()),
-    ];
+    let mut params =
+        vec![("from", p.from.timestamp_millis().to_string()), ("to", p.to.timestamp_millis().to_string())];
     let mut filter = |condition: &'static str, name: &'static str, value: String| {
         conditions.push(condition);
         params.push((name, value));
@@ -173,6 +184,12 @@ fn build(p: &SearchParams) -> Result<SearchQuery, ApiError> {
     }
     if let Some(ip) = p.ip {
         filter("(src_ip = {ip:IPv6} OR dst_ip = {ip:IPv6})", "ip", to_ipv6(ip).to_string());
+    }
+    if let Some(port) = p.port {
+        filter("dst_port = {port:UInt16}", "port", port.to_string());
+    }
+    if let Some(event_type) = &p.event_type {
+        filter("event_type = {event_type:String}", "event_type", escape(event_type));
     }
     if let Some(host) = &p.host {
         filter("host = {host:String}", "host", escape(host));
@@ -195,10 +212,23 @@ fn build(p: &SearchParams) -> Result<SearchQuery, ApiError> {
         let Some(severity) = Severity::from_name(name) else { return bad("unknown severity") };
         filter("toInt8(severity) >= {severity:Int8}", "severity", severity.level().to_string());
     }
-    if let Some(name) = &p.parse_status {
+    if p.parse_status.as_deref() == Some(INCOMPLETE) {
+        conditions.push("parse_status != 'parsed'");
+    } else if let Some(name) = &p.parse_status {
         let Some(status) = ParseStatus::from_name(name) else { return bad("unknown parse_status") };
         filter("parse_status = {parse_status:String}", "parse_status", status.as_str().to_owned());
     }
+    Ok(Where { sql: conditions.join(" AND "), params })
+}
+
+fn build(p: &SearchParams) -> Result<SearchQuery, ApiError> {
+    let bad = |text: &str| Err(ApiError::BadRequest(text.to_owned()));
+    let limit = p.limit.unwrap_or(DEFAULT_LIMIT);
+    if !(1..=MAX_LIMIT).contains(&limit) {
+        return bad("'limit' must be between 1 and 500");
+    }
+    let Where { sql: mut condition, mut params } = filters(p)?;
+    params.push(("limit", (limit + 1).to_string()));
     if let Some(cursor) = &p.cursor {
         // Continuing from the last row seen, rather than with OFFSET, stays fast on
         // page 100 and does not skip or repeat rows while new events arrive.
@@ -206,12 +236,11 @@ fn build(p: &SearchParams) -> Result<SearchQuery, ApiError> {
             .split_once('_')
             .and_then(|(ms, id)| Some((ms.parse::<i64>().ok()?, Uuid::parse_str(id).ok()?)));
         let Some((ms, id)) = parsed else { return bad("invalid cursor") };
-        filter(
-            "(timestamp, event_id) < (fromUnixTimestamp64Milli({cursor_ms:Int64}, 'UTC'), {cursor_id:UUID})",
-            "cursor_ms",
-            ms.to_string(),
+        condition.push_str(
+            " AND (timestamp, event_id) < \
+             (fromUnixTimestamp64Milli({cursor_ms:Int64}, 'UTC'), {cursor_id:UUID})",
         );
-        params.push(("cursor_id", id.to_string()));
+        params.extend([("cursor_ms", ms.to_string()), ("cursor_id", id.to_string())]);
     }
 
     let sql = format!(
@@ -219,9 +248,8 @@ fn build(p: &SearchParams) -> Result<SearchQuery, ApiError> {
          toUnixTimestamp64Milli(ingested_at) AS ingested_at_ms, sender_ip, transport, host, source_type, \
          event_category, event_type, severity, src_ip, src_port, dst_ip, dst_port, user, process, action, \
          outcome, message, raw, parse_status, tags, attributes \
-         FROM siem.events WHERE {} \
-         ORDER BY timestamp DESC, event_id DESC LIMIT {{limit:UInt32}}",
-        conditions.join(" AND ")
+         FROM siem.events WHERE {condition} \
+         ORDER BY timestamp DESC, event_id DESC LIMIT {{limit:UInt32}}"
     );
     Ok(SearchQuery { sql, params, limit: limit as usize })
 }
@@ -259,11 +287,11 @@ mod tests {
     fn user_input_never_reaches_the_sql_text() {
         let evil = "x' OR 1=1 --";
         let query = build(&params(serde_json::json!({
-            "q": evil, "host": evil, "user": evil, "source_type": evil
+            "q": evil, "host": evil, "user": evil, "source_type": evil, "event_type": evil
         })))
         .unwrap();
         assert!(!query.sql.contains("1=1"));
-        assert_eq!(query.params.iter().filter(|(_, v)| v == evil).count(), 4);
+        assert_eq!(query.params.iter().filter(|(_, v)| v == evil).count(), 5);
     }
 
     #[test]
@@ -279,6 +307,12 @@ mod tests {
         ] {
             assert!(matches!(build(&params(extra.clone())), Err(ApiError::BadRequest(_))), "{extra}");
         }
+    }
+
+    #[test]
+    fn incomplete_covers_both_unfinished_states() {
+        let sql = build(&params(serde_json::json!({ "parse_status": "incomplete" }))).unwrap().sql;
+        assert!(sql.contains("parse_status != 'parsed'"));
     }
 
     #[test]

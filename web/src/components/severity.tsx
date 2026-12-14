@@ -1,20 +1,24 @@
 import type { Severity } from '@/lib/api'
+import { cn } from '@/lib/utils'
 
-/** The word is always shown next to the colour, so nothing depends on colour alone. */
-const DOT: Record<Severity, string> = {
-  info: 'bg-zinc-400 dark:bg-zinc-500',
-  low: 'bg-sky-500',
-  medium: 'bg-amber-500',
-  high: 'bg-orange-600',
-  critical: 'bg-red-600',
+const COLOR: Record<Severity, string> = {
+  info: 'bg-info',
+  low: 'bg-low',
+  medium: 'bg-medium',
+  high: 'bg-high',
+  critical: 'bg-critical',
+}
+
+/** Always used together with the word, so nothing depends on seeing the colour. */
+export function SeverityMark({ severity, className }: { severity: Severity; className?: string }) {
+  return <span aria-hidden className={cn('inline-block size-2 shrink-0 rounded-[2px]', COLOR[severity], className)} />
 }
 
 export function SeverityLabel({ severity }: { severity: Severity }) {
-  const strong = severity === 'high' || severity === 'critical'
   return (
-    <span className={`inline-flex items-center gap-1.5 ${strong ? 'font-semibold' : ''}`}>
-      <span aria-hidden className={`size-2 shrink-0 rounded-full ${DOT[severity]}`} />
-      {severity}
+    <span className="inline-flex items-center gap-2">
+      <SeverityMark severity={severity} />
+      <span className="capitalize">{severity}</span>
     </span>
   )
 }

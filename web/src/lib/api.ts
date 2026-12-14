@@ -1,6 +1,8 @@
-/** Typed access to the backend. Mirrors crates/siem-api/src/search.rs. */
+/** Typed access to the backend. Mirrors the handlers in crates/siem-api/src. */
 
-export type Severity = 'info' | 'low' | 'medium' | 'high' | 'critical'
+/** Lowest first, like the `counts` in a summary. */
+export const SEVERITIES = ['info', 'low', 'medium', 'high', 'critical'] as const
+export type Severity = (typeof SEVERITIES)[number]
 
 export interface LogEvent {
   event_id: string
@@ -28,26 +30,66 @@ export interface LogEvent {
   attributes: Record<string, string>
 }
 
-/** `1.2.3.4:443` or `[::1]:443` */
-export function endpoint(ip: string | null, port: number | null): string {
-  if (!ip) return ''
-  if (port === null) return ip
-  return ip.includes(':') ? `[${ip}]:${port}` : `${ip}:${port}`
-}
-
 export interface SearchResult {
   events: LogEvent[]
   next_cursor: string | null
+}
+
+export interface Figures {
+  total: number
+  blocked: number
+  high: number
+  hosts: number
+  unrecognised: number
+}
+
+export interface FacetValue {
+  value: string
+  events: number
+  last_seen: number
+}
+
+export interface Summary {
+  step_ms: number
+  /** Buckets without events are missing. `counts` follows the order of SEVERITIES. */
+  buckets: { time: number; counts: number[] }[]
+  figures: Figures
+  previous: Figures | null
+  facets: Partial<Record<string, FacetValue[]>>
+}
+
+export interface AuditEntry {
+  id: number
+  at: string
+  username: string
+  ip: string
+  action: string
+  outcome: string
+  detail: Record<string, unknown> | null
+}
+
+export interface AuditPage {
+  entries: AuditEntry[]
+  next_before: number | null
+}
+
+export interface SessionInfo {
+  created_at: string
+  last_seen: string
+  current: boolean
 }
 
 export interface User {
   username: string
 }
 
+export const errorText = (error: unknown) => (error instanceof Error ? error.message : String(error))
+
 export class ApiError extends Error {
   readonly status: number
   constructor(status: number, message: string) {
-    super(message)
+    // The server writes messages in lower case; they are shown as sentences.
+    super(message.charAt(0).toUpperCase() + message.slice(1))
     this.status = status
   }
 }
@@ -74,15 +116,23 @@ async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
   return (response.status === 204 ? undefined : await response.json()) as T
 }
 
+const post = (body: unknown): RequestInit => ({
+  method: 'POST',
+  headers: { 'content-type': 'application/json' },
+  body: JSON.stringify(body),
+})
+
 export const api = {
   me: () => request<User>('/auth/me'),
   login: (username: string, password: string) =>
-    request<User>('/auth/login', {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ username, password }),
-    }),
+    request<User>('/auth/login', post({ username, password })),
   logout: () => request<void>('/auth/logout', { method: 'POST' }),
-  search: (params: URLSearchParams, signal: AbortSignal) =>
+  search: (params: URLSearchParams, signal?: AbortSignal) =>
     request<SearchResult>(`/events?${params}`, { signal }),
+  summary: (params: URLSearchParams, signal: AbortSignal) =>
+    request<Summary>(`/events/summary?${params}`, { signal }),
+  audit: (params: URLSearchParams, signal?: AbortSignal) => request<AuditPage>(`/audit?${params}`, { signal }),
+  sessions: (_query: URLSearchParams, signal: AbortSignal) => request<SessionInfo[]>('/account/sessions', { signal }),
+  endOtherSessions: () => request<{ ended: number }>('/account/sessions/end-others', post({})),
+  changePassword: (current: string, next: string) => request<void>('/account/password', post({ current, new: next })),
 }

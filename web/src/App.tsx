@@ -1,8 +1,9 @@
 import { useCallback, useEffect, useState } from 'react'
-import { LoginPage } from '@/components/login-page'
-import { SearchPage } from '@/components/search-page'
-import { Button } from '@/components/ui/button'
-import { ApiError, api, type User } from '@/lib/api'
+import { AppShell } from '@/components/app-shell'
+import { ErrorState } from '@/components/states'
+import { LoginPage } from '@/features/auth/login-page'
+import { ApiError, api, errorText, type User } from '@/lib/api'
+import { SessionEnded } from '@/lib/use-request'
 
 type Session = { state: 'loading' } | { state: 'error'; message: string } | { state: 'ready'; user: User | null }
 
@@ -14,7 +15,7 @@ export function App() {
       (user) => setSession({ state: 'ready', user }),
       (error: unknown) => {
         if (error instanceof ApiError && error.status === 401) setSession({ state: 'ready', user: null })
-        else setSession({ state: 'error', message: error instanceof Error ? error.message : String(error) })
+        else setSession({ state: 'error', message: errorText(error) })
       },
     )
   }, [])
@@ -26,11 +27,15 @@ export function App() {
   if (session.state === 'loading') return null
   if (session.state === 'error') {
     return (
-      <main className="flex min-h-svh flex-col items-center justify-center gap-4 p-4 text-center">
-        <p role="alert">{session.message}</p>
-        <Button onClick={check}>Try again</Button>
+      <main className="mx-auto grid min-h-svh max-w-md place-items-center p-4">
+        <ErrorState message={session.message} onRetry={check} />
       </main>
     )
   }
-  return session.user ? <SearchPage user={session.user} onLogout={onLogout} /> : <LoginPage onLogin={onLogin} />
+  if (!session.user) return <LoginPage onLogin={onLogin} />
+  return (
+    <SessionEnded value={onLogout}>
+      <AppShell user={session.user} onLogout={onLogout} />
+    </SessionEnded>
+  )
 }

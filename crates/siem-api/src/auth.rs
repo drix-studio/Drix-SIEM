@@ -68,7 +68,7 @@ impl Hasher {
         Ok(Hasher { dummy_hash: hash_password("not a real password")?, slots: Semaphore::new(4) })
     }
 
-    async fn verify(&self, password: String, hash: Option<String>) -> anyhow::Result<bool> {
+    pub(crate) async fn verify(&self, password: String, hash: Option<String>) -> anyhow::Result<bool> {
         let _slot = self.slots.acquire().await?;
         let user_exists = hash.is_some();
         let hash = hash.unwrap_or_else(|| self.dummy_hash.clone());
@@ -101,7 +101,7 @@ struct Attempts {
 }
 
 #[derive(Debug, PartialEq, Eq)]
-enum Verdict {
+pub(crate) enum Verdict {
     Allowed,
     /// This attempt is the first one over the limit: worth an audit entry.
     LimitReached,
@@ -112,7 +112,7 @@ enum Verdict {
 impl Throttle {
     /// Counts the attempt *before* the password is checked; otherwise many parallel
     /// requests could all get in before the first failure is recorded.
-    fn attempt(&self, ip: IpAddr, username: &str, now: Instant) -> Verdict {
+    pub(crate) fn attempt(&self, ip: IpAddr, username: &str, now: Instant) -> Verdict {
         let mut map = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         if map.len() >= MAX_TRACKED {
             map.retain(|_, a| now.saturating_duration_since(a.since) < WINDOW);
@@ -139,7 +139,7 @@ impl Throttle {
         verdict
     }
 
-    fn succeeded(&self, ip: IpAddr, username: &str) {
+    pub(crate) fn succeeded(&self, ip: IpAddr, username: &str) {
         let mut map = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         map.remove(&(ip, Some(username.to_ascii_lowercase())));
         if let Some(entry) = map.get_mut(&(ip, None)) {
@@ -183,6 +183,8 @@ fn cookie(value: &str, extra: &str) -> AppendHeaders<[(axum::http::HeaderName, S
 #[derive(Debug, Clone)]
 pub struct CurrentUser {
     pub username: String,
+    /// Identifies this session among the user's others.
+    pub session: TokenHash,
     pub ip: IpAddr,
 }
 
@@ -196,7 +198,7 @@ impl FromRequestParts<Arc<AppState>> for CurrentUser {
         let ConnectInfo(peer) = ConnectInfo::<SocketAddr>::from_request_parts(parts, state)
             .await
             .map_err(|e| anyhow!("no peer address: {e}"))?;
-        Ok(CurrentUser { username, ip: peer.ip().to_canonical() })
+        Ok(CurrentUser { username, session: token, ip: peer.ip().to_canonical() })
     }
 }
 
@@ -254,12 +256,9 @@ pub async fn login(
 pub async fn logout(
     State(state): State<Arc<AppState>>,
     user: CurrentUser,
-    headers: HeaderMap,
 ) -> Result<impl IntoResponse, ApiError> {
     state.store.audit(&user.username, &user.ip.to_string(), "logout", "success", json!({})).await?;
-    if let Some(token) = token_from(&headers) {
-        state.store.delete_session(token).await?;
-    }
+    state.store.delete_session(user.session).await?;
     Ok((StatusCode::NO_CONTENT, cookie("", "; Max-Age=0")))
 }
 

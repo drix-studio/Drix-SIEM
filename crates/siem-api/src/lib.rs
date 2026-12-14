@@ -7,9 +7,12 @@
 //!   transactions and updates, which ClickHouse is bad at. It also means that
 //!   whoever gets into ClickHouse still cannot touch accounts or the audit log.
 
+pub mod account;
 pub mod app;
+pub mod audit;
 pub mod auth;
 pub mod config;
 pub mod error;
 pub mod search;
 pub mod store;
+pub mod summary;
