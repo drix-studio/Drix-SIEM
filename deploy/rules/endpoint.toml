@@ -1,0 +1,128 @@
+# Changes on servers and computers, reported by the Drix agents.
+
+[[rule]]
+id = "user-created"
+name = "New user account"
+severity = "medium"
+description = """
+A new account was created. Attackers create accounts to come back later. Check that
+someone on your team made it."""
+window = "5m"
+where = "event_type = 'user_created'"
+group_by = ["host", "user"]
+summary = "The account {user} was created on {host}"
+mitre = ["T1136"]
+
+[[rule]]
+id = "admin-group-change"
+name = "Someone was made administrator"
+severity = "high"
+description = """
+An account was added to an administrator group (sudo, wheel, Administrators, Domain
+Admins). That gives full control of the machine. Confirm that it was planned."""
+window = "5m"
+where = "event_type = 'user_added_to_group' AND attributes['privileged'] = 'true'"
+group_by = ["host", "user"]
+values = { groups = "arrayStringConcat(groupUniqArray(5)(attributes['group']), ', ')" }
+summary = "{user} was added to {groups} on {host}"
+mitre = ["T1098"]
+
+[[rule]]
+id = "log-cleared"
+name = "Logs were deleted"
+severity = "critical"
+description = """
+A security log was cleared. This is rarely done for good reasons and is a classic
+way to hide an intrusion. The SIEM still has every event it received before."""
+window = "5m"
+where = "event_type = 'log_cleared'"
+group_by = ["host"]
+summary = "A log was cleared on {host}"
+mitre = ["T1070.001"]
+
+[[rule]]
+id = "protection-disabled"
+name = "Security protection turned off"
+severity = "high"
+description = """
+Antivirus real-time protection or another security feature was switched off.
+Malware does this first. Turn it back on and find out who turned it off."""
+window = "5m"
+where = "event_type = 'security_tool_disabled'"
+group_by = ["host"]
+summary = "Security protection was turned off on {host}"
+mitre = ["T1562.001"]
+
+[[rule]]
+id = "malware-detected"
+name = "Malware found"
+severity = "critical"
+description = """
+Antivirus (Microsoft Defender or macOS XProtect) reported malware. Check whether it
+was removed, and where the file came from."""
+window = "5m"
+where = "event_type = 'malware_detected'"
+group_by = ["host"]
+values = { threat = "any(if(attributes['threat'] != '', attributes['threat'], attributes['scanner']))" }
+summary = "Malware on {host}: {threat}"
+mitre = ["T1204"]
+
+[[rule]]
+id = "persistence-created"
+name = "New service or scheduled task"
+severity = "medium"
+description = """
+A new service or scheduled task was installed. Software installs do this, and so
+does malware that wants to survive a restart. Check that the program is known."""
+window = "5m"
+where = "event_type IN ('service_installed', 'scheduled_task_created')"
+group_by = ["host"]
+values = { names = "arrayStringConcat(groupUniqArray(3)(attributes['name']), ', ')" }
+summary = "New service or task on {host}: {names}"
+mitre = ["T1543", "T1053"]
+
+[[rule]]
+id = "suspicious-powershell"
+name = "Suspicious PowerShell"
+severity = "high"
+description = """
+PowerShell ran a script with signs of attack tools: hidden windows, encoded
+commands, downloads straight into memory, or known tool names."""
+window = "5m"
+where = "event_type = 'suspicious_powershell'"
+group_by = ["host"]
+values = { signs = "arrayStringConcat(groupUniqArray(5)(attributes['indicator']), ', ')" }
+summary = "Suspicious PowerShell on {host}: {signs}"
+mitre = ["T1059.001"]
+
+[[rule]]
+id = "hacking-tool-installed"
+name = "Hacking tool installed"
+severity = "medium"
+description = """
+A known attack or password-cracking tool was installed. Fine on a pentest machine;
+on a server it means someone is preparing an attack from it."""
+window = "5m"
+where = """
+event_type = 'package_installed' AND attributes['package'] IN ('nmap', 'masscan', 'zmap', 'hydra', 'medusa',
+'john', 'hashcat', 'sqlmap', 'nikto', 'metasploit-framework', 'aircrack-ng', 'ncat', 'netcat-traditional',
+'socat', 'responder', 'impacket-scripts', 'python3-impacket', 'crackmapexec', 'netexec', 'chisel', 'proxychains4')"""
+group_by = ["host"]
+values = { packages = "arrayStringConcat(groupUniqArray(5)(attributes['package']), ', ')" }
+summary = "{packages} installed on {host}"
+mitre = ["T1588.002"]
+
+[[rule]]
+id = "new-open-port"
+name = "New port open to the network"
+severity = "low"
+description = """
+A program started listening for connections from the network. Expected after
+installing a server; unexpected ones can be a backdoor. Ports from 49152 up are left
+out: the system hands those out for a moment (macOS's AirDrop does it all day)."""
+window = "5m"
+where = "event_type = 'port_open' AND severity != 'info' AND dst_port < 49152"
+group_by = ["host", "dst_port"]
+values = { program = "any(process)" }
+summary = "{program} opened port {dst_port} on {host}"
+mitre = ["T1571"]

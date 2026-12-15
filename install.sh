@@ -39,7 +39,6 @@ set_env() {
 
 step "Checking requirements"
 command -v openssl >/dev/null || fail "openssl is not installed"
-command -v curl >/dev/null || fail "curl is not installed"
 ./start.sh check
 
 step "Settings"
@@ -99,6 +98,14 @@ if [ -z "$(docker compose exec -T api siem-api user list)" ]; then
     else
         echo "Create an account with: ./start.sh add-user <name>"
     fi
+fi
+
+if [ "$(uname)" = Darwin ] && $interactive && command -v cargo >/dev/null; then
+    step "Logs from this Mac"
+    echo "The SIEM can collect this Mac's own security events: screen locks, sudo, permission"
+    echo "requests, malware scans, and which programs connect to which addresses."
+    ask mac_logs "Collect them? (yes/no)" yes
+    case "$mac_logs" in [Yy]*) scripts/mac-logs.sh on ;; esac
 fi
 
 step "Done"

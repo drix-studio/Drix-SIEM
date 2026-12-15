@@ -4,9 +4,18 @@ cert_file = "/run/secrets/api_crt"
 key_file = "/run/secrets/api_key"
 database = "/var/lib/siem/api.sqlite"
 web_dir = "/srv/web"
+# Envoy (docker-compose.yml); its x-siem-client-ip header is believed.
+trusted_proxies = ["172.31.253.2"]
 
 [clickhouse]
 url = "https://clickhouse:8443"
 user = "siem_read"
 password_file = "/run/secrets/ch_read_password"
 ca_file = "/run/secrets/ca_crt"
+
+# Agent installers on the Devices page. The agents are built into the image.
+[agents]
+dir = "/srv/agents"
+ca_file = "/run/secrets/ca_crt"
+collector_cert_file = "/run/secrets/collector_crt"
+port = 6514

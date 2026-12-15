@@ -1,0 +1,227 @@
+//! Installers for the agent, made on request with everything inside: the agent
+//! for each processor, the CA to check the collector with, and the collector's
+//! address. Nothing has to be downloaded on the computer being set up.
+//!
+//! Linux gets one shell script with the agent inside. Windows gets a zip file with a
+//! small script beside the .exe: PowerShell takes minutes to read a script with
+//! megabytes of data in it.
+
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use axum::Json;
+use axum::extract::rejection::QueryRejection;
+use axum::extract::{Query, State};
+use axum::http::header::{CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_TYPE};
+use axum::response::IntoResponse;
+use base64::Engine;
+use chrono::Utc;
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use sha2::{Digest, Sha256};
+use tokio::sync::OnceCell;
+
+use crate::app::AppState;
+use crate::auth::CurrentUser;
+use crate::error::ApiError;
+
+const LINUX: &str = include_str!("installers/linux.sh");
+const WINDOWS: &str = include_str!("installers/windows.ps1");
+/// Names in the collector's certificate that only work inside Docker.
+const INTERNAL_NAMES: &[&str] = &["collector"];
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AgentsConfig {
+    /// Built agents: linux-x86_64/siem-agent, linux-aarch64/siem-agent, windows-x86_64/siem-agent.exe.
+    pub dir: PathBuf,
+    /// The CA the agent checks the collector against.
+    pub ca_file: PathBuf,
+    /// The collector's certificate: the names in it are the addresses an agent may use.
+    pub collector_cert_file: PathBuf,
+    /// Port of the collector's TLS listener, as devices see it.
+    pub port: u16,
+}
+
+/// The agents, compressed once and kept: compressing 20 MB takes a moment.
+#[derive(Default)]
+pub struct Packed(OnceCell<Vec<(&'static str, Payload)>>);
+
+struct Payload {
+    base64: String,
+    sha256: String,
+    /// The file itself, for the zip file. Kept only for Windows.
+    raw: Option<Vec<u8>>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct Info {
+    /// Names and addresses the collector's certificate is valid for.
+    servers: Vec<String>,
+    port: u16,
+    /// Which installers can be made.
+    systems: Vec<&'static str>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Request {
+    /// `linux` or `windows`.
+    system: String,
+    /// One of `Info::servers`.
+    server: String,
+}
+
+pub async fn info(State(state): State<Arc<AppState>>, _user: CurrentUser) -> Result<Json<Info>, ApiError> {
+    let config = state.agents.as_ref().ok_or(ApiError::NotFound)?;
+    let mut systems = Vec::new();
+    if config.dir.join("linux-x86_64/siem-agent").exists()
+        && config.dir.join("linux-aarch64/siem-agent").exists()
+    {
+        systems.push("linux");
+    }
+    if config.dir.join("windows-x86_64/siem-agent.exe").exists() {
+        systems.push("windows");
+    }
+    Ok(Json(Info { servers: servers(&config.collector_cert_file)?, port: config.port, systems }))
+}
+
+pub async fn installer(
+    State(state): State<Arc<AppState>>,
+    user: CurrentUser,
+    request: Result<Query<Request>, QueryRejection>,
+) -> Result<impl IntoResponse, ApiError> {
+    let Query(request) = request.map_err(|e| ApiError::BadRequest(e.body_text()))?;
+    let config = state.agents.as_ref().ok_or(ApiError::NotFound)?;
+    // Only a name from the certificate: the agent could not verify any other, and
+    // the name ends up inside a script.
+    if !servers(&config.collector_cert_file)?.contains(&request.server) {
+        return Err(ApiError::BadRequest(
+            "the collector's certificate does not contain that name".to_owned(),
+        ));
+    }
+    let (template, file_name, content_type) = match request.system.as_str() {
+        "linux" => (LINUX, "install-drix-agent.sh", "text/x-shellscript; charset=utf-8"),
+        "windows" => (WINDOWS, "drix-agent-windows.zip", "application/zip"),
+        _ => return Err(ApiError::BadRequest("system must be linux or windows".to_owned())),
+    };
+    let detail = json!({ "system": request.system, "server": request.server });
+    state.store.audit(&user.username, &user.ip.to_string(), "agent.download", "success", detail).await?;
+
+    let packed = state.packed.0.get_or_try_init(|| pack(config.dir.clone())).await?;
+    let ca = std::fs::read_to_string(&config.ca_file).map_err(anyhow::Error::from)?;
+    let server = if request.server.contains(':') {
+        format!("[{}]:{}", request.server, config.port)
+    } else {
+        format!("{}:{}", request.server, config.port)
+    };
+    let mut script = template
+        .replace("{{GENERATED}}", &Utc::now().format("%Y-%m-%d %H:%M UTC").to_string())
+        .replace("{{SERVER}}", &server)
+        .replace("{{CA}}", ca.trim());
+    for (name, payload) in packed {
+        script = script
+            .replace(&format!("{{{{AGENT_{name}}}}}"), &payload.base64)
+            .replace(&format!("{{{{SHA256_{name}}}}}"), &payload.sha256);
+    }
+    let body = if request.system == "windows" {
+        // PowerShell reads a script without a byte order mark as the local code page.
+        script.insert(0, '\u{feff}');
+        let script = script.replace('\n', "\r\n");
+        let exe = packed.iter().find(|(name, _)| *name == "WINDOWS").and_then(|(_, p)| p.raw.clone());
+        let exe = exe.ok_or_else(|| anyhow::anyhow!("no Windows agent"))?;
+        windows_zip(&script, &exe, &server)?
+    } else {
+        script.into_bytes()
+    };
+    Ok((
+        [
+            (CONTENT_TYPE, content_type.to_owned()),
+            (CONTENT_DISPOSITION, format!("attachment; filename=\"{file_name}\"")),
+            (CACHE_CONTROL, "no-store".to_owned()),
+        ],
+        body,
+    ))
+}
+
+fn windows_zip(script: &str, exe: &[u8], server: &str) -> anyhow::Result<Vec<u8>> {
+    use zip::write::SimpleFileOptions;
+    let readme = format!(
+        "Drix SIEM agent for Windows\r\n\r\n\
+         1. Unpack this zip file (right-click, Extract All).\r\n\
+         2. Open PowerShell as administrator in the unpacked folder.\r\n\
+         3. Run: powershell -ExecutionPolicy Bypass -File .\\install-drix-agent.ps1\r\n\r\n\
+         The agent sends this computer's security events to {server}.\r\n\
+         To remove it, run the same command with -Uninstall at the end.\r\n"
+    );
+    let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    let options = SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+    for (name, bytes) in [
+        ("install-drix-agent.ps1", script.as_bytes()),
+        ("drix-agent.exe", exe),
+        ("README.txt", readme.as_bytes()),
+    ] {
+        zip.start_file(name, options)?;
+        zip.write_all(bytes)?;
+    }
+    Ok(zip.finish()?.into_inner())
+}
+
+/// The DNS names and IP addresses in a PEM certificate's subjectAltName.
+fn servers(cert_file: &Path) -> Result<Vec<String>, ApiError> {
+    use x509_parser::extensions::GeneralName;
+    let pem = std::fs::read(cert_file).map_err(anyhow::Error::from)?;
+    let (_, pem) =
+        x509_parser::pem::parse_x509_pem(&pem).map_err(|e| anyhow::anyhow!("collector certificate: {e}"))?;
+    let cert = pem.parse_x509().map_err(|e| anyhow::anyhow!("collector certificate: {e}"))?;
+    let mut names = Vec::new();
+    if let Ok(Some(san)) = cert.subject_alternative_name() {
+        for name in &san.value.general_names {
+            let text = match name {
+                GeneralName::DNSName(dns) => (*dns).to_owned(),
+                GeneralName::IPAddress(bytes) => match bytes.len() {
+                    4 => <[u8; 4]>::try_from(*bytes)
+                        .map(|b| std::net::IpAddr::from(b).to_string())
+                        .unwrap_or_default(),
+                    16 => <[u8; 16]>::try_from(*bytes)
+                        .map(|b| std::net::IpAddr::from(b).to_string())
+                        .unwrap_or_default(),
+                    _ => continue,
+                },
+                _ => continue,
+            };
+            if !text.is_empty() && !INTERNAL_NAMES.contains(&text.as_str()) {
+                names.push(text);
+            }
+        }
+    }
+    Ok(names)
+}
+
+/// Compresses and encodes the agents, off the async threads.
+async fn pack(dir: PathBuf) -> Result<Vec<(&'static str, Payload)>, ApiError> {
+    let packed = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
+        let mut out = Vec::new();
+        for (name, path) in [
+            ("X86_64", "linux-x86_64/siem-agent"),
+            ("AARCH64", "linux-aarch64/siem-agent"),
+            ("WINDOWS", "windows-x86_64/siem-agent.exe"),
+        ] {
+            let Ok(bytes) = std::fs::read(dir.join(path)) else { continue };
+            let sha256 = Sha256::digest(&bytes).iter().map(|b| format!("{b:02x}")).collect();
+            let mut gzip = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::best());
+            gzip.write_all(&bytes)?;
+            let encoded = base64::engine::general_purpose::STANDARD.encode(gzip.finish()?);
+            // Short lines: some editors and mail programs break on very long ones.
+            let lines: Vec<&str> =
+                encoded.as_bytes().chunks(76).filter_map(|chunk| std::str::from_utf8(chunk).ok()).collect();
+            let raw = (name == "WINDOWS").then_some(bytes);
+            out.push((name, Payload { base64: lines.join("\n"), sha256, raw }));
+        }
+        Ok(out)
+    })
+    .await
+    .map_err(anyhow::Error::from)??;
+    Ok(packed)
+}

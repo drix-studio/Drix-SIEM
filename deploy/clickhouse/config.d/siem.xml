@@ -15,7 +15,9 @@
             <dhParamsFile remove="1"/>
             <!-- Clients log in with a password, not with a certificate. -->
             <verificationMode>none</verificationMode>
-            <disableProtocols>sslv2,sslv3,tlsv1,tlsv1_1</disableProtocols>
+            <!-- TLS 1.3 only, and only the hybrid post-quantum key exchange
+                 (X25519 + ML-KEM-768): every client of ClickHouse is our own. -->
+            <disableProtocols>sslv2,sslv3,tlsv1,tlsv1_1,tlsv1_2</disableProtocols>
             <preferServerCiphers>true</preferServerCiphers>
         </server>
     </openSSL>

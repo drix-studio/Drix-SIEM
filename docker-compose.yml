@@ -23,14 +23,24 @@ services:
       CLICKHOUSE_USER: siem_admin
       CLICKHOUSE_PASSWORD_FILE: /run/secrets/ch_admin_password
       CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT: "1"
+      # TLS 1.3 with post-quantum key exchange only; see the file.
+      OPENSSL_CONF: /siem/openssl.cnf
     secrets: [ch_admin_password, clickhouse_crt, clickhouse_key, ca_crt]
     volumes:
       - clickhouse-data:/var/lib/clickhouse
       - ./deploy/clickhouse/config.d/siem.xml:/etc/clickhouse-server/config.d/siem.xml:ro
+      - ./deploy/clickhouse/openssl.cnf:/siem/openssl.cnf:ro
+      - ./deploy/clickhouse/client.xml:/siem/client.xml:ro
     ulimits:
       nofile: { soft: 262144, hard: 262144 }
     healthcheck:
-      test: ["CMD", "wget", "-qO-", "--ca-certificate=/run/secrets/ca_crt", "https://localhost:8443/ping"]
+      # clickhouse-client, because the image's wget cannot do post-quantum TLS.
+      test:
+        - CMD-SHELL
+        - >-
+          CLICKHOUSE_PASSWORD="$$(cat /run/secrets/ch_admin_password)" clickhouse-client
+          --config-file /siem/client.xml --secure --host localhost --port 9440
+          --user siem_admin --query 'SELECT 1'
       interval: 5s
       timeout: 3s
       retries: 30
@@ -41,10 +51,13 @@ services:
     entrypoint: ["bash", "/siem/migrate.sh"]
     restart: "no"
     networks: [backend]
-    secrets: [ch_admin_password, ch_ingest_password, ch_read_password, ca_crt]
+    environment:
+      OPENSSL_CONF: /siem/openssl.cnf
+    secrets: [ch_admin_password, ch_ingest_password, ch_read_password, ch_detect_password, ca_crt]
     volumes:
       - ./deploy/clickhouse/migrate.sh:/siem/migrate.sh:ro
       - ./deploy/clickhouse/client.xml:/siem/client.xml:ro
+      - ./deploy/clickhouse/openssl.cnf:/siem/openssl.cnf:ro
       - ./deploy/clickhouse/migrations:/siem/migrations:ro
     depends_on:
       clickhouse: { condition: service_healthy }
@@ -68,14 +81,49 @@ services:
       # on the very first start the table should exist before events arrive.
       migrate: { condition: service_completed_successfully }
 
-  api:
+  # Runs the detection rules, writes alerts, and downloads country data and public
+  # blocklists; `edge` gives it the internet access for those downloads. It has no
+  # published ports.
+  detect:
     <<: *hardening
-    build: { context: ., target: api }
+    build: { context: ., target: detect }
     networks: [backend, edge]
+    secrets: [ch_detect_password, ca_crt]
+    volumes:
+      - ./deploy/config/detect.docker.toml:/etc/siem/detect.toml:ro
+      # Mounted, so that rules can be changed with ./start.sh restart, no rebuild.
+      - ./deploy/rules:/etc/siem/rules:ro
+    depends_on:
+      migrate: { condition: service_completed_successfully }
+
+  # The web page's front door: TLS 1.3 with post-quantum key exchange towards
+  # browsers and towards the API. See deploy/envoy/envoy.yaml.
+  proxy:
+    <<: *hardening
+    image: envoyproxy/envoy:distroless-v1.40-latest
+    command: ["-c", "/etc/envoy/envoy.yaml", "--disable-hot-restart", "--log-level", "warn"]
+    networks:
+      edge: {}
+      # Fixed, because the API believes the client address header only from here.
+      web: { ipv4_address: 172.31.253.2 }
     ports:
       # Local machine only by default. Set SIEM_UI_BIND=0.0.0.0 to open it up.
       - "${SIEM_UI_BIND:-127.0.0.1}:8443:8443"
-    secrets: [ch_read_password, ca_crt, api_crt, api_key]
+    secrets: [ca_crt, proxy_crt, proxy_key]
+    volumes:
+      - ./deploy/envoy/envoy.yaml:/etc/envoy/envoy.yaml:ro
+    depends_on: [api]
+
+  api:
+    <<: *hardening
+    build: { context: ., target: api }
+    # No published port and no route out: only Envoy can reach it. A fixed
+    # address too, or Docker could hand Envoy's to the API.
+    networks:
+      backend: {}
+      web: { ipv4_address: 172.31.253.3 }
+    # collector_crt: a public certificate; the names in it are what agents may use.
+    secrets: [ch_read_password, ca_crt, api_crt, api_key, collector_crt]
     volumes:
       - api-data:/var/lib/siem
       - ./deploy/config/api.docker.toml:/etc/siem/api.toml:ro
@@ -85,6 +133,11 @@ services:
 networks:
   # `internal` means no route to the outside, in either direction.
   backend: { internal: true }
+  # Envoy and the API. The subnet is fixed for the proxy's address; change it here
+  # and in deploy/config/api.docker.toml if it clashes with a network of yours.
+  web:
+    internal: true
+    ipam: { config: [{ subnet: 172.31.253.0/29 }] }
   edge: {}
 
 volumes:
@@ -96,6 +149,7 @@ secrets:
   ch_admin_password: { file: ./secrets/ch_admin_password }
   ch_ingest_password: { file: ./secrets/ch_ingest_password }
   ch_read_password: { file: ./secrets/ch_read_password }
+  ch_detect_password: { file: ./secrets/ch_detect_password }
   ca_crt: { file: ./secrets/ca.crt }
   clickhouse_crt: { file: ./secrets/clickhouse.crt }
   clickhouse_key: { file: ./secrets/clickhouse.key }
@@ -103,3 +157,5 @@ secrets:
   collector_key: { file: ./secrets/collector.key }
   api_crt: { file: ./secrets/api.crt }
   api_key: { file: ./secrets/api.key }
+  proxy_crt: { file: ./secrets/proxy.crt }
+  proxy_key: { file: ./secrets/proxy.key }

@@ -37,6 +37,10 @@ pub struct Tls {
     pub key_file: PathBuf,
     /// If set, clients must present a certificate signed by this CA.
     pub client_ca_file: Option<PathBuf>,
+    /// Refuse senders that cannot do the post-quantum key exchange
+    /// (X25519MLKEM768), instead of falling back to plain X25519.
+    #[serde(default)]
+    pub post_quantum_only: bool,
 }
 
 #[derive(Debug, Clone, Deserialize)]

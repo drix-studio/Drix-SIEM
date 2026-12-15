@@ -1,18 +1,23 @@
 use std::io::{BufRead, IsTerminal};
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, bail};
 use axum_server::Handle;
 use axum_server::tls_rustls::RustlsConfig;
 use clap::{Parser, Subcommand};
+use rustls_pki_types::ServerName;
 use serde_json::json;
 use siem_api::app::{AppState, router};
 use siem_api::auth::{hash_password, validate_username};
 use siem_api::config::Config;
 use siem_api::store::{AuditFilter, Store};
 use siem_clickhouse::ClickHouse;
+use siem_tls::KeyExchange;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
 use tokio::signal::unix::{SignalKind, signal};
 use tracing_subscriber::EnvFilter;
 
@@ -37,6 +42,15 @@ enum Command {
         #[arg(long, default_value_t = 50)]
         limit: u32,
     },
+    /// Open the web page like a browser would, and show how the connection is
+    /// encrypted. Fails unless it is TLS 1.3 with post-quantum key exchange.
+    Probe {
+        /// host:port of the web page.
+        address: String,
+        /// The CA that signed its certificate.
+        #[arg(long, default_value = "/run/secrets/ca_crt")]
+        ca: PathBuf,
+    },
 }
 
 #[derive(Subcommand)]
@@ -59,6 +73,10 @@ async fn main() -> anyhow::Result<()> {
         .with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")))
         .with_ansi(std::io::stdout().is_terminal())
         .init();
+    if let Command::Probe { address, ca } = &cli.command {
+        // Needs neither the configuration nor the database.
+        return probe(address, ca).await;
+    }
     let config = Config::load(&cli.config)?;
     let store = Store::open(&config.database)?;
     match cli.command {
@@ -80,6 +98,7 @@ async fn main() -> anyhow::Result<()> {
             }
             Ok(())
         }
+        Command::Probe { .. } => Ok(()),
     }
 }
 
@@ -89,10 +108,17 @@ async fn run(config: Config, store: Store) -> anyhow::Result<()> {
     if store.usernames().await?.is_empty() {
         tracing::warn!("no accounts exist yet; create one with: siem-api user add <name>");
     }
-    let tls = RustlsConfig::from_pem_file(&config.cert_file, &config.key_file)
-        .await
-        .context("loading the TLS certificate and key")?;
-    let app = router(AppState::new(store, clickhouse)?, &config.web_dir);
+    // TLS 1.3 with the post-quantum key exchange only. Behind Envoy that is the
+    // only client; without it, every current browser supports it.
+    let mut tls =
+        siem_tls::server_config(&config.cert_file, &config.key_file, None, KeyExchange::PostQuantum)
+            .context("loading the TLS certificate and key")?;
+    tls.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+    let tls = RustlsConfig::from_config(Arc::new(tls));
+    let app = router(
+        AppState::new(store, clickhouse, config.trusted_proxies.clone(), config.agents.clone())?,
+        &config.web_dir,
+    );
 
     let handle = Handle::new();
     let mut terminate = signal(SignalKind::terminate())?;
@@ -154,4 +180,28 @@ fn read_password() -> anyhow::Result<String> {
         bail!("the passwords do not match");
     }
     Ok(password)
+}
+
+async fn probe(address: &str, ca: &Path) -> anyhow::Result<()> {
+    let (host, _port) = address.rsplit_once(':').context("give the address as host:port")?;
+    let name = ServerName::try_from(host.to_owned()).context("invalid host name")?;
+    let connector =
+        tokio_rustls::TlsConnector::from(Arc::new(siem_tls::client_config(ca, KeyExchange::PostQuantum)?));
+    let check = async {
+        let tcp = TcpStream::connect(address).await?;
+        let mut tls = connector.connect(name, tcp).await.context("TLS handshake")?;
+        let described = siem_tls::describe(tls.get_ref().1);
+        let request = format!("GET /healthz HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n");
+        tls.write_all(request.as_bytes()).await?;
+        let mut response = Vec::new();
+        tls.take(4096).read_to_end(&mut response).await?;
+        let status = String::from_utf8_lossy(&response).lines().next().unwrap_or_default().to_owned();
+        if !status.starts_with("HTTP/1.1 200") {
+            bail!("unexpected answer: {status:?}");
+        }
+        anyhow::Ok(described)
+    };
+    let described = tokio::time::timeout(Duration::from_secs(5), check).await.context("timed out")??;
+    println!("{described}");
+    Ok(())
 }

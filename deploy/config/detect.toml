@@ -1,0 +1,20 @@
+# Detection configuration for a systemd installation.
+rules_dir = "/etc/siem/rules"
+interval = "1m"
+
+[quiet_devices]
+enabled = true
+agent_after = "45m"   # agents report every 15 minutes
+device_after = "2h"   # other devices, if they normally log nearly every hour
+
+[intel]
+# Country data (DB-IP Lite, monthly) and public blocklists (every 6 hours). Needs
+# internet access; without it, the rest works and countries stay empty.
+enabled = true
+refresh = "6h"
+
+[clickhouse]
+url = "https://clickhouse.lab.example:8443"
+user = "siem_detect"
+password_file = "/etc/siem/secrets/ch_detect_password"
+ca_file = "/etc/siem/tls/ca.crt"

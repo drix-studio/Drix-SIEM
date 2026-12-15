@@ -1,6 +1,7 @@
 import { SearchXIcon, SlidersHorizontalIcon } from 'lucide-react'
 import { useMemo, useState } from 'react'
 import { DataTable } from '@/components/data-table'
+import { FixedPeriodEmpty } from '@/components/fixed-period-empty'
 import { PageHeader } from '@/components/page-header'
 import { Panel } from '@/components/panel'
 import { RangePicker } from '@/components/range-picker'
@@ -9,7 +10,7 @@ import { Button } from '@/components/ui/button'
 import { Skeleton } from '@/components/ui/skeleton'
 import { Timeline } from '@/features/timeline/timeline'
 import { api, type LogEvent } from '@/lib/api'
-import { type Filters, timeOnly, toUrl } from '@/lib/filters'
+import { type Filters, LATEST, timeOnly, toUrl } from '@/lib/filters'
 import { day, number, zone } from '@/lib/format'
 import { navigate } from '@/lib/router'
 import { useOlder } from '@/lib/use-older'
@@ -58,7 +59,7 @@ export default function EventsPage() {
       {error ? (
         <ErrorState message={error} onRetry={problem ? undefined : refresh} />
       ) : (
-        <div className={`grid gap-4 transition-opacity ${loading && first.data ? 'opacity-60' : ''}`}>
+        <div className={`grid grid-cols-[minmax(0,1fr)] gap-4 transition-opacity ${loading && first.data ? 'opacity-60' : ''}`}>
           {(!summary.data || total > 0) && (
             <Panel>
               {summary.data && query ? (
@@ -78,7 +79,7 @@ export default function EventsPage() {
               <Button variant="outline" className="xl:hidden" aria-expanded={showFacets} onClick={() => setShowFacets(!showFacets)}>
                 <SlidersHorizontalIcon aria-hidden /> {showFacets ? 'Hide filters' : 'Filters'}
               </Button>
-              <div className={`max-xl:pt-4 xl:-ml-2 xl:block ${showFacets ? '' : 'hidden'}`}>
+              <div className={`max-xl:pt-4 xl:-ml-2 xl:block xl:pt-3 ${showFacets ? '' : 'hidden'}`}>
                 {summary.data ? <Facets summary={summary.data} filters={filters} onChange={go} /> : <Skeleton className="ml-2 h-96" />}
               </div>
             </div>
@@ -110,18 +111,23 @@ export default function EventsPage() {
                   groupBy={eventDay}
                 />
               )}
-              {first.data && events.length === 0 && (
-                <EmptyState
-                  icon={SearchXIcon}
-                  title="No matching events"
-                  action={
-                    <Button variant="outline" onClick={() => go(timeOnly(filters))}>
-                      Clear all filters
-                    </Button>
-                  }
-                >
-                  Try a longer period or remove a filter.
-                </EmptyState>
+              {first.data && events.length === 0 && filters.range === 'custom' && toUrl(filters) === toUrl(timeOnly(filters)) ? (
+                <FixedPeriodEmpty filters={filters} onLatest={() => go(LATEST)} />
+              ) : (
+                first.data &&
+                events.length === 0 && (
+                  <EmptyState
+                    icon={SearchXIcon}
+                    title="No matching events"
+                    action={
+                      <Button variant="outline" onClick={() => go(timeOnly(filters))}>
+                        Clear all filters
+                      </Button>
+                    }
+                  >
+                    Try a longer period or remove a filter.
+                  </EmptyState>
+                )
               )}
               {(older.hasMore || older.error) && (
                 <div className="border-t p-2">

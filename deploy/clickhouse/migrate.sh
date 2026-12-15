@@ -32,6 +32,7 @@ done
 hash_of() { tr -d '\r\n' < "$SECRETS/$1" | sha256sum | cut -d' ' -f1; }
 ingest_hash="$(hash_of ch_ingest_password)"
 read_hash="$(hash_of ch_read_password)"
+detect_hash="$(hash_of ch_detect_password)"
 
 echo "applying users and grants"
 client <<SQL
@@ -49,5 +50,28 @@ ALTER USER siem_read IDENTIFIED WITH sha256_hash BY '$read_hash'
              output_format_json_quote_64bit_integers = 0;
 REVOKE ALL ON *.* FROM siem_read;
 GRANT SELECT ON siem.events TO siem_read;
+GRANT SELECT ON siem.alerts TO siem_read;
+GRANT SELECT ON siem.host_hourly TO siem_read;
+GRANT SELECT ON siem.geo_networks TO siem_read;
+GRANT SELECT ON siem.intel_networks TO siem_read;
+GRANT dictGet ON siem.geo TO siem_read;
+GRANT dictGet ON siem.intel TO siem_read;
+
+-- Detection: reads events, writes alerts, and refreshes the country and blocklist
+-- data. It cannot change or delete events.
+CREATE USER IF NOT EXISTS siem_detect IDENTIFIED WITH sha256_hash BY '$detect_hash';
+ALTER USER siem_detect IDENTIFIED WITH sha256_hash BY '$detect_hash'
+    SETTINGS max_execution_time = 30, max_memory_usage = 2000000000, max_threads = 4,
+             output_format_json_quote_64bit_integers = 0;
+REVOKE ALL ON *.* FROM siem_detect;
+GRANT SELECT ON siem.events TO siem_detect;
+GRANT SELECT ON siem.host_hourly TO siem_detect;
+GRANT SELECT, INSERT ON siem.alerts TO siem_detect;
+GRANT SELECT, INSERT ON siem.geo_networks TO siem_detect;
+GRANT SELECT, INSERT ON siem.intel_networks TO siem_detect;
+GRANT dictGet ON siem.geo TO siem_detect;
+GRANT dictGet ON siem.intel TO siem_detect;
+-- Only grantable for all dictionaries; geo and intel are the only ones there are.
+GRANT SYSTEM RELOAD DICTIONARY ON *.* TO siem_detect;
 SQL
 echo "done"

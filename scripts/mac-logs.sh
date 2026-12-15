@@ -1,0 +1,105 @@
+#!/usr/bin/env bash
+# Sends security events from this Mac to the SIEM, in the background.
+#
+#   scripts/mac-logs.sh on        install the agent and start it, now and at login
+#   scripts/mac-logs.sh off       stop it and remove everything it installed
+#   scripts/mac-logs.sh status    is it running?
+#   scripts/mac-logs.sh preview   show on screen what it would send; sends nothing
+#
+# It runs as you, without admin rights. Already stored events are not affected by off.
+set -euo pipefail
+cd "$(dirname "${BASH_SOURCE[0]}")/.."
+
+label=local.drix-siem.agent
+folder="$HOME/Library/Application Support/Drix SIEM"
+plist="$HOME/Library/LaunchAgents/$label.plist"
+log="$HOME/Library/Logs/drix-siem-agent.log"
+domain="gui/$(id -u)"
+
+fail() { printf 'Error: %s\n' "$*" >&2; exit 1; }
+is_loaded() { launchctl print "$domain/$label" >/dev/null 2>&1; }
+
+build() {
+    command -v cargo >/dev/null || fail "Rust is needed to build the agent. See https://rustup.rs"
+    echo "Building the agent..."
+    cargo build --quiet --release --locked -p siem-agent
+}
+
+unload() {
+    is_loaded || return 0
+    launchctl bootout "$domain/$label" 2>/dev/null || true
+    # It returns before the service is gone, and loading it again would then fail.
+    for _ in $(seq 20); do
+        is_loaded || return 0
+        sleep 0.25
+    done
+}
+
+on() {
+    [ -s secrets/ca.crt ] || fail "run ./install.sh first"
+    build
+    unload
+    # A copy outside the project, so that rebuilding or moving it does no harm.
+    mkdir -p "$folder" "$(dirname "$plist")" "$(dirname "$log")"
+    install -m 755 target/release/siem-agent "$folder/siem-agent"
+    install -m 644 secrets/ca.crt "$folder/ca.crt"
+
+    rm -f "$plist"
+    plutil -create xml1 "$plist"
+    plutil -insert Label -string "$label" "$plist"
+    plutil -insert ProgramArguments -array "$plist"
+    local argument
+    for argument in "$folder/siem-agent" --server localhost:6514 --ca-file "$folder/ca.crt"; do
+        plutil -insert ProgramArguments -string "$argument" -append "$plist"
+    done
+    plutil -insert RunAtLoad -bool true "$plist"
+    plutil -insert KeepAlive -bool true "$plist"
+    plutil -insert ProcessType -string Background "$plist"
+    plutil -insert StandardErrorPath -string "$log" "$plist"
+    chmod 600 "$plist"
+    : > "$log"
+    launchctl bootstrap "$domain" "$plist"
+
+    for _ in $(seq 20); do
+        if grep -q ' connected ' "$log"; then
+            echo "This Mac now sends its security events to the SIEM."
+            return
+        fi
+        sleep 0.5
+    done
+    echo "The agent is installed, but has not reached the SIEM yet. It keeps trying. Last messages:"
+    tail -n 3 "$log"
+}
+
+off() {
+    unload
+    rm -f "$plist" "$log" "$folder/siem-agent" "$folder/ca.crt"
+    rmdir "$folder" 2>/dev/null || true
+    echo "This Mac no longer sends events."
+}
+
+status() {
+    if ! is_loaded; then
+        echo "Mac logs: off"
+        return
+    fi
+    # The last of these messages tells the current state.
+    if grep -E ' connected |connection lost|cannot connect' "$log" 2>/dev/null | tail -n 1 | grep -q ' connected '; then
+        echo "Mac logs: on, connected"
+    else
+        echo "Mac logs: on, but not connected. See $log"
+    fi
+}
+
+[ "$(uname)" = Darwin ] || fail "this only works on a Mac"
+case "${1:-}" in
+    on) on ;;
+    off) off ;;
+    status) status ;;
+    preview)
+        build
+        echo "Press Ctrl+C to stop."
+        exec target/release/siem-agent --print
+        ;;
+    *) sed -n '2,10s/^# \{0,1\}//p' "${BASH_SOURCE[0]}"; exit 1 ;;
+esac

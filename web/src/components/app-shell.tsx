@@ -1,4 +1,4 @@
-import { ActivityIcon, ClipboardListIcon, LayoutDashboardIcon, SearchIcon, SettingsIcon } from 'lucide-react'
+import { ActivityIcon, BellIcon, ClipboardListIcon, LayoutDashboardIcon, MonitorSmartphoneIcon, SearchIcon, SettingsIcon } from 'lucide-react'
 import { type CSSProperties, lazy, Suspense, useEffect, useState } from 'react'
 import { toast } from 'sonner'
 import { AppSidebar, type PageLink } from '@/components/app-sidebar'
@@ -16,7 +16,9 @@ import { usePath, useSearch } from '@/lib/router'
 // Loaded when first opened, so that logging in does not wait for the chart library.
 const PAGES = [
   { path: '/', name: 'Overview', icon: LayoutDashboardIcon, timed: true, page: lazy(() => import('@/features/overview/overview-page')) },
+  { path: '/alerts', name: 'Alerts', icon: BellIcon, timed: false, page: lazy(() => import('@/features/alerts/alerts-page')) },
   { path: '/events', name: 'Events', icon: ActivityIcon, timed: true, page: lazy(() => import('@/features/events/events-page')) },
+  { path: '/devices', name: 'Devices', icon: MonitorSmartphoneIcon, timed: false, page: lazy(() => import('@/features/devices/devices-page')) },
   { path: '/audit', name: 'Audit log', icon: ClipboardListIcon, timed: false, page: lazy(() => import('@/features/audit/audit-page')) },
   { path: '/settings', name: 'Settings', icon: SettingsIcon, timed: false, page: lazy(() => import('@/features/settings/settings-page')) },
 ] as const
@@ -56,7 +58,7 @@ export function AppShell({ user, onLogout }: { user: User; onLogout: () => void 
               <SearchIcon aria-hidden />
             </Button>
           </div>
-          <div className="mx-auto grid w-full max-w-[96rem] content-start gap-4 px-4 py-5 md:px-6">
+          <div className="mx-auto grid w-full max-w-[96rem] grid-cols-[minmax(0,1fr)] content-start gap-4 px-4 py-5 md:px-6">
             <Suspense fallback={<PageLoading title={current.name} />}>
               <current.page />
             </Suspense>

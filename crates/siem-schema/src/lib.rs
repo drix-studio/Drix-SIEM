@@ -90,6 +90,8 @@ string_enum! {
     /// What kind of thing happened. Deliberately a short list: detection rules
     /// filter on it, so it has to mean the same thing for every source.
     Category {
+        /// Users and groups created, changed or deleted.
+        Account => "account",
         Authentication => "authentication",
         Configuration => "configuration",
         IntrusionDetection => "intrusion_detection",

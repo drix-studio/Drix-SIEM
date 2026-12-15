@@ -1,0 +1,113 @@
+# The network: scans, intrusion prevention, and traffic with known bad addresses.
+
+[[rule]]
+id = "port-scan"
+name = "Port scan"
+severity = "medium"
+description = """
+One address tried many different ports and was blocked: it is looking for services
+to attack. From the internet this is constant background noise; from inside your
+network it means a machine there is compromised or someone is testing."""
+window = "5m"
+where = "action = 'blocked' AND dst_port IS NOT NULL"
+group_by = ["src_ip"]
+values = { ports = "uniqExact(dst_port)" }
+having = "ports >= 20"
+summary = "{src_ip} tried {ports} ports ({hits} blocked attempts)"
+mitre = ["T1046"]
+
+[[rule]]
+id = "host-sweep"
+name = "Network sweep"
+severity = "medium"
+description = """
+One address tried to reach many different machines: it is mapping the network."""
+window = "5m"
+where = "action = 'blocked' AND dst_ip IS NOT NULL"
+group_by = ["src_ip"]
+values = { hosts = "uniqExact(dst_ip)" }
+having = "hosts >= 20"
+summary = "{src_ip} tried {hosts} different addresses"
+mitre = ["T1018"]
+
+[[rule]]
+id = "intrusion-prevention"
+name = "Threat stopped by the gateway"
+severity = "high"
+description = """
+The gateway's intrusion prevention (IPS) recognised an attack. If it was blocked,
+nothing got through, but the source is worth a look, especially if it is inside."""
+window = "5m"
+where = "event_category = 'intrusion_detection' AND src_ip IS NOT NULL"
+group_by = ["src_ip", "event_type"]
+values = { target = "replaceRegexpOne(toString(any(dst_ip)), '^::ffff:', '')", what = "any(message)" }
+summary = "{src_ip} -> {target}: {what}"
+mitre = ["T1190"]
+
+[[rule]]
+id = "allowed-from-blocklisted"
+name = "Traffic let in from a known bad address"
+severity = "high"
+description = """
+An address on a public blocklist (Spamhaus, abuse.ch, CINS) reached you and was not
+blocked. Blocked attempts from such addresses are normal internet noise and are
+only marked in the events; this one got through."""
+window = "5m"
+where = """
+src_ip IS NOT NULL AND action != 'blocked'
+AND dictGetOrDefault('siem.intel', 'category', tuple(assumeNotNull(src_ip)), '') NOT IN ('', 'tor')"""
+group_by = ["src_ip"]
+values = { lists = "arrayStringConcat(arrayDistinct(arrayMap(l -> transform(l, ['spamhaus_drop', 'spamhaus_drop_v6', 'feodo', 'cins', 'tor_exit'], ['Spamhaus DROP', 'Spamhaus DROP', 'abuse.ch Feodo Tracker', 'CINS Army', 'Tor'], l), splitByChar(',', any(dictGetOrDefault('siem.intel', 'lists', tuple(assumeNotNull(src_ip)), ''))))), ', ')", target = "any(host)" }
+summary = "{src_ip} (on {lists}) reached {target}"
+mitre = ["T1190"]
+
+[[rule]]
+id = "contact-with-botnet"
+name = "Connection to a known botnet server"
+severity = "critical"
+description = """
+A machine of yours talked to an address listed as malware command-and-control
+(abuse.ch Feodo Tracker) or as hijacked (Spamhaus DROP). The machine is probably
+infected: take it off the network and investigate."""
+window = "5m"
+where = """
+dst_ip IS NOT NULL AND action != 'blocked'
+AND match(dictGetOrDefault('siem.intel', 'category', tuple(assumeNotNull(dst_ip)), ''), 'botnet|malicious')"""
+group_by = ["dst_ip"]
+values = { lists = "arrayStringConcat(arrayDistinct(arrayMap(l -> transform(l, ['spamhaus_drop', 'spamhaus_drop_v6', 'feodo', 'cins', 'tor_exit'], ['Spamhaus DROP', 'Spamhaus DROP', 'abuse.ch Feodo Tracker', 'CINS Army', 'Tor'], l), splitByChar(',', any(dictGetOrDefault('siem.intel', 'lists', tuple(assumeNotNull(dst_ip)), ''))))), ', ')", machines = "arrayStringConcat(groupUniqArray(5)(if(host != '', host, replaceRegexpOne(toString(src_ip), '^::ffff:', ''))), ', ')" }
+summary = "{machines} contacted {dst_ip}, listed on {lists}"
+mitre = ["T1071"]
+
+[[rule]]
+id = "login-through-tor"
+name = "Login through Tor"
+severity = "high"
+description = """
+Someone logged in successfully from a Tor exit node, which hides where they really
+are. Unusual for normal users; common for attackers using stolen passwords."""
+window = "10m"
+where = """
+event_category = 'authentication' AND outcome = 'success' AND src_ip IS NOT NULL
+AND has(splitByChar(',', dictGetOrDefault('siem.intel', 'category', tuple(assumeNotNull(src_ip)), '')), 'tor')"""
+group_by = ["user", "src_ip"]
+summary = "{user} logged in through Tor ({src_ip})"
+mitre = ["T1090.003", "T1078"]
+
+[[rule]]
+id = "spoofed-agent-syslog"
+name = "Agent format sent as plain syslog"
+severity = "high"
+description = """
+A line using the Drix agent's own format (the drix@32473 element) arrived as plain
+syslog on port 514 instead of over the encrypted agent connection. A real agent only
+uses the encrypted port, so this is either a misconfigured agent or someone trying to
+forge events from a host or agent they do not control. The SIEM ignored the forged
+fields. Find the sender; if it is not a real agent, block it from port 514."""
+window = "10m"
+# Match on arrival, not the sender's own time: a forged line must not dodge this
+# alert by claiming an old timestamp.
+match_on = "ingested_at"
+where = "has(tags, 'agent_format_on_plain_syslog')"
+group_by = ["host"]
+summary = "Someone sent forged agent events claiming to be {host}, over plain syslog"
+mitre = ["T1565.001", "T1562.006"]

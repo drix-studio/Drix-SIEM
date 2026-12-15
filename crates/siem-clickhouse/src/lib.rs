@@ -9,7 +9,8 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use bytes::Bytes;
-use reqwest::{Certificate, Client, StatusCode, Url};
+use reqwest::{Client, StatusCode, Url};
+use rustls_platform_verifier::BuilderVerifierExt;
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 
@@ -78,10 +79,6 @@ pub struct ClickHouse {
 impl ClickHouse {
     /// Reads the files named in `config`. Does not connect yet.
     pub fn new(config: &Config, timeout: Duration) -> Result<Self, Error> {
-        // Pick rustls' crypto backend once per process. An error only means that
-        // it was already chosen.
-        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
-
         let url = Url::parse(&config.url).map_err(|e| Error::Config(format!("{}: {e}", config.url)))?;
         let loopback = matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"));
         if url.scheme() != "https" && !loopback {
@@ -92,17 +89,23 @@ impl ClickHouse {
         if password.is_empty() {
             return Err(Error::Config(format!("{} is empty", config.password_file.display())));
         }
-        let mut builder = Client::builder()
+        let builder = Client::builder()
             .connect_timeout(Duration::from_secs(5))
             .timeout(timeout)
             // Never forward credentials or logs to wherever a redirect or a
             // HTTP_PROXY variable points.
             .redirect(reqwest::redirect::Policy::none())
             .no_proxy();
-        if let Some(path) = &config.ca_file {
-            let pem = read(path)?;
-            builder = builder.tls_certs_only(Certificate::from_pem_bundle(pem.as_bytes())?);
+        // TLS 1.3 with the post-quantum key exchange only (see siem-tls).
+        // ClickHouse is configured to accept nothing else either.
+        let kx = siem_tls::KeyExchange::PostQuantum;
+        let tls = match &config.ca_file {
+            Some(path) => siem_tls::client_config(path, kx),
+            None => siem_tls::client_builder(kx)
+                .and_then(|b| Ok(b.with_platform_verifier()?.with_no_client_auth())),
         }
+        .map_err(|e| Error::Config(format!("TLS: {e:#}")))?;
+        let builder = builder.tls_backend_preconfigured(tls);
         Ok(Self { client: builder.build()?, url, user: config.user.clone(), password })
     }
 
@@ -132,9 +135,21 @@ impl ClickHouse {
         sql: &str,
         params: &[(&str, String)],
     ) -> Result<Vec<T>, Error> {
+        self.select_with(sql, params, &[]).await
+    }
+
+    /// [`select`](Self::select) with ClickHouse settings for this query only, for
+    /// example `("readonly", "2")`.
+    pub async fn select_with<T: DeserializeOwned>(
+        &self,
+        sql: &str,
+        params: &[(&str, String)],
+        settings: &[(&str, &str)],
+    ) -> Result<Vec<T>, Error> {
         let names: Vec<String> = params.iter().map(|(name, _)| format!("param_{name}")).collect();
         let mut url_params: Vec<(&str, &str)> =
             names.iter().zip(params).map(|(name, (_, value))| (name.as_str(), value.as_str())).collect();
+        url_params.extend_from_slice(settings);
         // Buffer the result on the server, so an error halfway through arrives as
         // an HTTP error and not as a truncated "200 OK".
         url_params.push(("wait_end_of_query", "1"));
@@ -143,6 +158,11 @@ impl ClickHouse {
             .filter(|line| !line.is_empty())
             .map(|line| serde_json::from_slice(line).map_err(Error::from))
             .collect()
+    }
+
+    /// Runs a statement that returns nothing, such as `SYSTEM RELOAD DICTIONARY`.
+    pub async fn execute(&self, sql: &str) -> Result<(), Error> {
+        self.send(&[], Bytes::from(sql.to_owned())).await.map(drop)
     }
 
     pub async fn ping(&self) -> Result<(), Error> {

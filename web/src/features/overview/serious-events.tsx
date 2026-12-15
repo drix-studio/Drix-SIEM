@@ -11,7 +11,7 @@ import { link, navigate } from '@/lib/router'
 import { useRequest } from '@/lib/use-request'
 import type { EventsUrl } from './overview-page'
 
-// The host has its own list next to this one.
+// The panel is narrow; the host is in the details.
 const HIDDEN = { host: false }
 
 export function SeriousEvents({ query, url }: { query: URLSearchParams; url: EventsUrl }) {

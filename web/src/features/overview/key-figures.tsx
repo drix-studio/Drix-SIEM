@@ -1,3 +1,4 @@
+import { ShieldAlertIcon } from 'lucide-react'
 import { Panel } from '@/components/panel'
 import { SeverityMark } from '@/components/severity'
 import type { Figures, Summary } from '@/lib/api'
@@ -20,7 +21,7 @@ export function KeyFigures({ summary, filters, url }: { summary: Summary; filter
     { label: 'Events', key: 'total', url: url() },
     { label: 'Blocked', key: 'blocked', url: url({ action: 'blocked' }) },
     { label: 'High or critical', key: 'high', url: url({ min_severity: 'high' }) },
-    { label: 'Hosts reporting', key: 'hosts' },
+    { label: 'Blocklisted traffic', key: 'listed', url: url({ intel: 'listed' }) },
     { label: 'Not fully understood', key: 'unrecognised', url: url({ parse_status: 'incomplete' }) },
   ]
   return (
@@ -33,6 +34,7 @@ export function KeyFigures({ summary, filters, url }: { summary: Summary; filter
             <div key={key} className="relative bg-card p-4 first:@max-2xl:col-span-2 has-[a:hover]:bg-muted">
               <dt className="flex items-center gap-2 text-xs text-muted-foreground">
                 {key === 'high' && figures.high > 0 && <SeverityMark severity="high" />}
+                {key === 'listed' && figures.listed > 0 && <ShieldAlertIcon aria-hidden className="size-3.5 text-warning" />}
                 {url ? (
                   // The link covers the whole cell.
                   <a {...link(url)} className="after:absolute after:inset-0">

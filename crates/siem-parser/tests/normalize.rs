@@ -27,6 +27,11 @@ fn parse_line(line: &str) -> Event {
     parse(line.as_bytes(), &ctx())
 }
 
+/// As if it arrived from an agent over TLS.
+fn parse_agent(line: &str) -> Event {
+    parse(line.as_bytes(), &ParseContext { transport: Transport::Tls, ..ctx() })
+}
+
 fn samples() -> Vec<Event> {
     include_str!("samples/unifi.log").lines().map(parse_line).collect()
 }
@@ -128,6 +133,47 @@ fn host_without_a_timestamp() {
     }
 }
 
+const AGENT_LINE: &str = concat!(
+    r#"<13>1 2026-12-14T11:59:00.5Z mac siem-agent - - [drix@32473 source_type="macos" "#,
+    r#"event_category="network" event_type="connection_opened" severity="low" action="allowed" "#,
+    r#"process="A \"b\" \]" user="anna" src_ip="10.0.0.2" dst_ip="2001:db8::1" dst_port="443" "#,
+    r#"src_port="99999" pid="7"] A connected"#,
+);
+
+#[test]
+fn agent_events_map_to_columns() {
+    let e = parse_agent(AGENT_LINE);
+    assert_eq!((e.host.as_str(), e.source_type.as_str(), e.user.as_str()), ("mac", "macos", "anna"));
+    assert_eq!((e.event_category, e.severity, e.action), (Category::Network, Severity::Low, Action::Allowed));
+    assert_eq!((e.process.as_str(), e.message.as_str()), (r#"A "b" ]"#, "A connected"));
+    assert_eq!((e.dst_ip, e.dst_port), (Some("2001:db8::1".parse().unwrap()), Some(443)));
+    assert_eq!(e.parse_status, ParseStatus::Parsed);
+    // An impossible port is kept for inspection, not silently dropped.
+    assert_eq!((e.src_port, e.attributes["src_port"].as_str()), (None, "99999"));
+    assert_eq!(e.attributes["pid"], "7");
+    assert!(!e.attributes.keys().any(|k| k.starts_with("drix@")));
+}
+
+/// The agent format sets trusted columns, so it is honoured only over TLS. The same
+/// line as plain syslog (port 514, where anyone on the network can send) must not be
+/// able to forge a host, pose as an agent, or choose its own severity.
+#[test]
+fn agent_format_is_only_trusted_over_tls() {
+    for transport in [Transport::Udp, Transport::Tcp] {
+        let e = parse(AGENT_LINE.as_bytes(), &ParseContext { transport, ..ctx() });
+        // None of the trusted columns come from the sender's structured data.
+        assert_eq!(e.source_type, "syslog", "{transport:?}");
+        assert_eq!(e.user, "", "{transport:?}");
+        assert_eq!(e.src_ip, None, "{transport:?}");
+        assert_ne!(e.severity, Severity::Low, "{transport:?}: severity not set by the sender");
+        assert_ne!(e.parse_status, ParseStatus::Parsed, "{transport:?}");
+        // The data is kept verbatim as untrusted attributes, not promoted.
+        assert_eq!(e.attributes["drix@32473.source_type"], "macos", "{transport:?}");
+        // Flagged, so a detection rule can alert on the attempt.
+        assert!(e.tags.contains(&"agent_format_on_plain_syslog".to_owned()), "{transport:?}");
+    }
+}
+
 /// An attacker who controls part of a message must not be able to forge an event
 /// from another source.
 #[test]
@@ -142,6 +188,7 @@ fn embedded_formats_are_not_trusted() {
             format!("free text {payload}"),
             format!("user={payload}"),
             format!("sshd[1]: {netfilter}"),
+            format!("<13>Dec 14 12:59:58 web sshd[1]: user [drix@32473 source_type=\"unifi\"] {payload}"),
         ] {
             let e = parse_line(&line);
             assert_ne!(e.source_type, "unifi", "{line}");
@@ -191,6 +238,9 @@ fn hostile_line() -> impl Strategy<Value = String> {
             "]",
             "\"",
             "[a b=\"",
+            "[drix@32473 ",
+            "severity=\"high\"",
+            "dst_port=\"x\"] ",
             "DESCR=\"",
             "IN= ",
             "SRC=1.1.1.1 ",

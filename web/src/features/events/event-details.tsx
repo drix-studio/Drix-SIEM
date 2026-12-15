@@ -1,6 +1,7 @@
 import { ChevronDownIcon, ChevronUpIcon, CopyIcon } from 'lucide-react'
 import type { ReactNode } from 'react'
 import { toast } from 'sonner'
+import { AddressFacts } from '@/components/address-facts'
 import { SeverityLabel } from '@/components/severity'
 import { Button } from '@/components/ui/button'
 import { Sheet, SheetContent, SheetDescription, SheetHeader, SheetTitle } from '@/components/ui/sheet'
@@ -24,7 +25,12 @@ export function EventDetails({ events, event, onChange, onPivot }: Props) {
   return (
     <Sheet modal={false} open={event !== null} onOpenChange={(open) => !open && onChange(null)}>
       <SheetContent
-        className="gap-0 data-[side=right]:w-full data-[side=right]:sm:max-w-lg"
+        className="gap-0 outline-none data-[side=right]:w-full data-[side=right]:sm:max-w-lg"
+        // Focus goes to the panel itself, not to the first value that happens to be a link.
+        onOpenAutoFocus={(e) => {
+          e.preventDefault()
+          if (e.target instanceof HTMLElement) e.target.focus()
+        }}
         onInteractOutside={(e) => {
           // A click on another row switches to that event instead of closing.
           if (e.target instanceof Element && e.target.closest('tr[data-row]')) e.preventDefault()
@@ -61,7 +67,7 @@ function Details({ event, onPivot }: { event: LogEvent; onPivot: Props['onPivot'
       <button
         type="button"
         title={`Search for ${value}`}
-        className={`value-link rounded-sm text-left break-all ${options.mono ? 'font-mono' : ''}`}
+        className={`value-link rounded-sm text-left wrap-anywhere ${options.mono ? 'font-mono' : ''}`}
         onClick={() => onPivot(field, String(value))}
       >
         {options.text ?? value}
@@ -71,9 +77,25 @@ function Details({ event, onPivot }: { event: LogEvent; onPivot: Props['onPivot'
   const rows: Row[] = [
     ['Severity', <SeverityLabel key="severity" severity={event.severity} />],
     ['Time', full(event.timestamp)],
-    ['Source', pivot('ip', event.src_ip, { mono: true })],
+    [
+      'Source',
+      event.src_ip && (
+        <>
+          {pivot('ip', event.src_ip, { mono: true })}
+          <AddressFacts country={event.src_country} lists={event.src_lists} onCountry={(c) => onPivot('country', c)} />
+        </>
+      ),
+    ],
     ['Source port', event.src_port !== null && <span className="font-mono">{event.src_port}</span>],
-    ['Destination', pivot('ip', event.dst_ip, { mono: true })],
+    [
+      'Destination',
+      event.dst_ip && (
+        <>
+          {pivot('ip', event.dst_ip, { mono: true })}
+          <AddressFacts country={event.dst_country} lists={event.dst_lists} onCountry={(c) => onPivot('country', c)} />
+        </>
+      ),
+    ],
     [
       'Destination port',
       event.dst_port !== null && (
@@ -96,9 +118,9 @@ function Details({ event, onPivot }: { event: LogEvent; onPivot: Props['onPivot'
     ['Received', full(event.ingested_at)],
     ['Delivered by', `${event.sender_ip ?? 'unknown'} over ${event.transport.toUpperCase()}`],
     ['Parsing', words(event.parse_status)],
-    ['Event ID', <span key="id" className="font-mono break-all">{event.event_id}</span>],
+    ['Event ID', <span key="id" className="font-mono wrap-anywhere">{event.event_id}</span>],
   ]
-  const attributes = Object.entries(event.attributes).map(([name, value]): Row => [name, <span key={name} className="font-mono break-all">{value}</span>])
+  const attributes = Object.entries(event.attributes).map(([name, value]): Row => [name, <span key={name} className="font-mono wrap-anywhere">{value}</span>])
 
   async function copyRaw() {
     try {
@@ -126,7 +148,7 @@ function Details({ event, onPivot }: { event: LogEvent; onPivot: Props['onPivot'
           </Button>
         }
       >
-        <pre className="rounded-md border bg-muted p-3 font-mono leading-5 break-all whitespace-pre-wrap">{event.raw}</pre>
+        <pre className="rounded-md border bg-muted p-3 font-mono leading-5 wrap-anywhere whitespace-pre-wrap">{event.raw}</pre>
       </Section>
       <Section title="Collection">
         <Definitions rows={origin} />
@@ -156,7 +178,7 @@ function Definitions({ rows, mono = false }: { rows: Row[]; mono?: boolean }) {
         .filter(([, value]) => value !== null && value !== '' && value !== false)
         .map(([label, value]) => (
           <div key={label} className="col-span-2 grid grid-cols-subgrid">
-            <dt className={`text-muted-foreground ${mono ? 'font-mono break-all' : ''}`}>{label}</dt>
+            <dt className={`text-muted-foreground ${mono ? 'font-mono wrap-anywhere' : ''}`}>{label}</dt>
             <dd className="break-words">{value}</dd>
           </div>
         ))}

@@ -4,7 +4,8 @@
 #
 #   scripts/bootstrap.sh [extra host name or IP ...]
 #
-# The extra names go into the certificates of the API and the collector. Pass the
+# The extra names go into the certificates that browsers and devices see: the
+# web page's (Envoy, "proxy") and the collector's. Pass the
 # address people and devices will use, for example:
 #   scripts/bootstrap.sh siem.lab.example 192.168.1.20
 #
@@ -23,7 +24,7 @@ mkdir -p secrets
 chmod 700 secrets
 cd secrets
 
-for name in admin ingest read; do
+for name in admin ingest read detect; do
     file="ch_${name}_password"
     [ -s "$file" ] || openssl rand -hex 32 > "$file"
 done
@@ -53,9 +54,11 @@ issue() { # issue <service> <name or IP> ...
 }
 issue clickhouse clickhouse localhost 127.0.0.1
 issue collector collector localhost 127.0.0.1 "$@"
+issue proxy proxy localhost 127.0.0.1 "$@"
+# Browsers reach the API through Envoy, except in an install without Docker.
 issue api api localhost 127.0.0.1 "$@"
 
-chmod 644 ./*.crt ch_*_password clickhouse.key collector.key api.key
+chmod 644 ./*.crt ch_*_password clickhouse.key collector.key api.key proxy.key
 chmod 600 ca.key
 
 echo "Wrote certificates and passwords to $(pwd)"

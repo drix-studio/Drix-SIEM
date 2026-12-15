@@ -1,0 +1,19 @@
+[package]
+name = "siem-tls"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+anyhow = "1.0.105"
+rustls = { version = "0.23.49", default-features = false, features = ["aws-lc-rs", "logging", "std"] }
+rustls-pki-types = "1.16.0"
+
+[dev-dependencies]
+rcgen = "0.14.12"
+rustls = { version = "0.23.49", default-features = false, features = ["aws-lc-rs", "tls12", "std"] }
+tempfile = "3.27.0"

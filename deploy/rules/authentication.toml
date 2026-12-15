@@ -1,0 +1,118 @@
+# Logins: guessing, spraying, and the moment guessing works.
+#
+# Every rule picks events with `where` (ClickHouse SQL over siem.events), groups
+# them with `group_by`, and fires when `having` holds within `window`. See
+# crates/siem-detect/src/rules.rs for the format. `siem-detect rules` lists them.
+
+[[rule]]
+id = "login-brute-force"
+name = "Password guessing from one address"
+severity = "high"
+description = """
+Many failed logins from the same address in a short time: someone or something is
+guessing passwords. Check whether the address is yours. If not, block it on the
+gateway and make sure the targeted accounts have strong passwords."""
+window = "5m"
+where = "event_category = 'authentication' AND outcome = 'failure' AND event_type NOT IN ('sudo_failed', 'authorization_denied')"
+group_by = ["src_ip"]
+having = "hits >= 10"
+values = { users = "uniqExact(user)" }
+summary = "{hits} failed logins from {src_ip}, against {users} account(s)"
+mitre = ["T1110"]
+
+[[rule]]
+id = "password-spraying"
+name = "One address tries many accounts"
+severity = "high"
+description = """
+Failed logins for many different user names from one address. Attackers try one
+common password against many accounts, staying below lockout limits. Block the
+address, and look for any account that did log in from it."""
+window = "15m"
+where = "event_category = 'authentication' AND outcome = 'failure' AND user != ''"
+group_by = ["src_ip"]
+values = { users = "uniqExact(user)" }
+having = "users >= 5"
+summary = "{src_ip} tried {users} different accounts"
+mitre = ["T1110.003"]
+
+[[rule]]
+id = "login-after-guessing"
+name = "Successful login after failed attempts"
+severity = "critical"
+description = """
+An address that failed to log in several times then succeeded. That can be a user
+who finally remembered the password, or a guessed password. Ask the user; if it was
+not them, change the password at once and end their sessions."""
+window = "30m"
+where = "event_category = 'authentication' AND outcome IN ('failure', 'success') AND event_type NOT IN ('sudo_failed', 'sudo_command', 'authorization_denied', 'admin_authorization')"
+group_by = ["src_ip"]
+values = { failures = "countIf(outcome = 'failure')", successes = "countIf(outcome = 'success')", failed_at = "minIf(timestamp, outcome = 'failure')", succeeded_at = "maxIf(timestamp, outcome = 'success')", accounts = "arrayStringConcat(groupUniqArrayIf(5)(user, outcome = 'success' AND user != ''), ', ')" }
+# `>=`: syslog times have whole seconds, so both can fall in the same second.
+having = "failures >= 5 AND successes >= 1 AND succeeded_at >= failed_at"
+summary = "{src_ip} logged in as {accounts} after {failures} failed attempts"
+mitre = ["T1110", "T1078"]
+
+[[rule]]
+id = "sudo-failures"
+name = "Repeated failed sudo"
+severity = "medium"
+description = """
+A user failed to become administrator with sudo several times. Mistyped passwords
+happen; repeated failures can mean someone who has the account but not the password
+is trying to take over the machine."""
+window = "10m"
+where = "event_type = 'sudo_failed' AND attributes['reason'] != 'a password is required'"
+group_by = ["host", "user"]
+having = "hits >= 3"
+summary = "{user} failed sudo {hits} times on {host}"
+mitre = ["T1548.003"]
+
+[[rule]]
+id = "account-locked"
+name = "Account locked out"
+severity = "medium"
+description = """
+Windows locked an account after too many wrong passwords. Find out where the
+attempts came from in the events around it."""
+window = "5m"
+where = "event_type = 'account_locked'"
+group_by = ["host", "user"]
+summary = "The account {user} was locked on {host}"
+mitre = ["T1110"]
+
+[[rule]]
+id = "screen-unlock-guessing"
+name = "Guessing at a locked screen"
+severity = "medium"
+description = """
+Several wrong passwords at the lock screen of a computer: someone at the keyboard
+is trying to get in."""
+window = "10m"
+where = "event_type = 'screen_unlock_failed'"
+group_by = ["host"]
+having = "hits >= 5"
+summary = "{hits} wrong passwords at the lock screen of {host}"
+mitre = ["T1110.001"]
+
+[[rule]]
+id = "login-from-new-country"
+name = "Login from a new country"
+severity = "medium"
+description = """
+An account logged in from a country it has not logged in from in the last 30 days.
+Travel and VPNs explain many of these; an unknown login from abroad is how stolen
+passwords usually show up."""
+window = "10m"
+where = """
+event_category = 'authentication' AND outcome = 'success' AND user != '' AND src_ip IS NOT NULL
+AND dictGetOrDefault('siem.geo', 'country', tuple(assumeNotNull(src_ip)), '') != ''
+AND user IN (SELECT user FROM siem.events WHERE timestamp > now() - INTERVAL 30 DAY AND timestamp < now() - INTERVAL 1 DAY AND event_category = 'authentication' AND outcome = 'success')
+AND (user, dictGetOrDefault('siem.geo', 'country', tuple(assumeNotNull(src_ip)), '')) NOT IN (
+    SELECT user, dictGetOrDefault('siem.geo', 'country', tuple(assumeNotNull(src_ip)), '') FROM siem.events
+    WHERE timestamp > now() - INTERVAL 30 DAY AND timestamp < now() - INTERVAL 1 HOUR
+      AND event_category = 'authentication' AND outcome = 'success' AND src_ip IS NOT NULL)"""
+group_by = ["user", "src_ip"]
+values = { country = "any(dictGetOrDefault('siem.geo', 'country', tuple(assumeNotNull(src_ip)), ''))" }
+summary = "{user} logged in from {country} ({src_ip}) for the first time in 30 days"
+mitre = ["T1078"]

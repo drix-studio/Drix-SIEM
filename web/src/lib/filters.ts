@@ -1,3 +1,5 @@
+import { clock, shortDay } from '@/lib/format'
+
 /**
  * Search filters. They live in the page URL, so a search can be bookmarked,
  * shared with a teammate, and undone with the Back button.
@@ -26,6 +28,8 @@ export const FIELDS = [
   'user',
   'source_type',
   'parse_status',
+  'country',
+  'intel',
 ] as const
 
 export type Field = (typeof FIELDS)[number]
@@ -42,6 +46,8 @@ export const FIELD_NAMES: Record<Exclude<Field, 'q'>, { key: string; label: stri
   user: { key: 'user', label: 'User' },
   source_type: { key: 'source', label: 'Source type' },
   parse_status: { key: 'parsing', label: 'Parsing' },
+  country: { key: 'country', label: 'Country' },
+  intel: { key: 'listed', label: 'Blocklist' },
 }
 
 export interface Filters extends Record<Field, string> {
@@ -66,6 +72,8 @@ export const DEFAULT_FILTERS: Filters = {
   user: '',
   source_type: '',
   parse_status: '',
+  country: '',
+  intel: '',
 }
 
 const isRange = (value: string): value is Filters['range'] => value === 'custom' || Object.hasOwn(RANGES, value)
@@ -146,3 +154,16 @@ export function toLocalInput(date: Date): string {
     `T${pad(date.getHours())}:${pad(date.getMinutes())}`
   )
 }
+
+/** "Last 24 hours", or the fixed period, for example "14 Dec, 09:00 – 15 Dec, 12:00". */
+export function rangeLabel({ range, from, to }: Pick<Filters, 'range' | 'from' | 'to'>): string {
+  if (range !== 'custom') return RANGES[range].label
+  const [start, end] = [new Date(from), new Date(to)]
+  if (Number.isNaN(start.getTime()) || Number.isNaN(end.getTime())) return 'Choose a period'
+  const sameDay = start.toDateString() === end.toDateString()
+  const year = start.getFullYear() === new Date().getFullYear() ? '' : ` ${start.getFullYear()}`
+  return `${shortDay(start)}${year}, ${clock(start)} – ${sameDay ? '' : `${shortDay(end)}, `}${clock(end)}`
+}
+
+/** Back to a period that moves with the clock. */
+export const LATEST: Partial<Filters> = { range: '24h', from: '', to: '' }

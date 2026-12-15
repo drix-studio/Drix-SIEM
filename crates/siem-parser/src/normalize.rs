@@ -6,6 +6,7 @@ use chrono::{DateTime, Utc};
 use chrono_tz::Tz;
 use siem_schema::{Action, Category, Event, Outcome, ParseStatus, Severity, Transport};
 
+use crate::agent;
 use crate::cef::{self, Cef};
 use crate::netfilter;
 use crate::syslog::{self, Format, Syslog};
@@ -39,7 +40,15 @@ pub fn parse(raw: &[u8], ctx: &ParseContext) -> Event {
 
     // Which body format? Order matters only for speed; they are exclusive.
     let mut time = resolve_time(log.time, ctx.default_zone, ctx);
-    if let Some((host, body)) = find_cef(&log)
+    // The agent format must arrive over TLS. On plain syslog it is a forgery attempt
+    // or a misconfigured agent: flag it (a rule can alert), then parse as usual.
+    if ctx.transport != Transport::Tls && agent::is_present(&log) {
+        event.tag("agent_format_on_plain_syslog");
+    }
+
+    if agent::apply(&mut event, &log, ctx.transport) {
+        // Nothing left to work out.
+    } else if let Some((host, body)) = find_cef(&log)
         && let Some(parsed) = cef::parse(body)
     {
         if let Some(host) = host {

@@ -1,4 +1,4 @@
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 
 use anyhow::Context;
@@ -15,6 +15,12 @@ pub struct Config {
     pub database: PathBuf,
     /// The built frontend (`web/dist`).
     pub web_dir: PathBuf,
+    /// Reverse proxies (Envoy) whose `x-siem-client-ip` header is believed. Leave
+    /// empty when browsers connect to the API directly.
+    #[serde(default)]
+    pub trusted_proxies: Vec<IpAddr>,
+    /// Agent installers offered on the Devices page. Leave out to offer none.
+    pub agents: Option<crate::agents::AgentsConfig>,
     pub clickhouse: siem_clickhouse::Config,
 }
 

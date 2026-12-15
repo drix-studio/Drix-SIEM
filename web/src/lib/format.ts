@@ -57,6 +57,15 @@ export function eventMessage(event: LogEvent): string {
   return [`Rule “${described}”`, protocol, input && `in on ${input}`].filter(Boolean).join(', ')
 }
 
+/**
+ * Shortens an IPv6 address to its first and last part, `2606:…:9365`, so that it fits
+ * in a table. Where it is used, the full address must be available too.
+ */
+export function shortIp(ip: string): string {
+  const parts = ip.split(':')
+  return parts.length > 4 && ip.length > 18 ? `${parts[0]}:…:${parts.at(-1)}` : ip
+}
+
 /** `1.2.3.4:443` or `[::1]:443` */
 export function endpoint(ip: string | null, port: number | null): string {
   if (!ip) return ''
@@ -87,3 +96,32 @@ const SERVICES: Record<string, string> = {
 }
 /** The service usually found on a port. A convention, not something we detected. */
 export const service = (port: string): string | undefined => SERVICES[port]
+
+const regions = new Intl.DisplayNames([LOCALE], { type: 'region' })
+/** `DK` becomes `Denmark`. Unknown codes stay as they are. */
+export function countryName(code: string): string {
+  try {
+    return regions.of(code) ?? code
+  } catch {
+    return code
+  }
+}
+
+const LIST_NAMES: Record<string, string> = {
+  spamhaus_drop: 'Spamhaus DROP',
+  spamhaus_drop_v6: 'Spamhaus DROP',
+  feodo: 'abuse.ch Feodo Tracker',
+  cins: 'CINS Army',
+  tor_exit: 'Tor exit node',
+}
+/** `cins,feodo` becomes `CINS Army, abuse.ch Feodo Tracker`. */
+export function listNames(lists: string): string {
+  const names = lists
+    .split(',')
+    .filter(Boolean)
+    .map((list) => LIST_NAMES[list] ?? words(list))
+  return [...new Set(names)].join(', ')
+}
+
+/** A Tor exit is worth knowing, but not a sign of attack the way the others are. */
+export const onlyTor = (lists: string) => lists.split(',').every((list) => list === 'tor_exit')

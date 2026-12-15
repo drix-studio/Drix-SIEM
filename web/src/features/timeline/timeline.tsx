@@ -83,10 +83,11 @@ export function Timeline({ summary, from, to, onSelect, height = 144 }: Props) {
   const opacity = (i: number) => (drag && (i < Math.min(drag.start, drag.end) || i > Math.max(drag.start, drag.end)) ? 0.3 : 1)
 
   return (
-    <div className="grid grid-cols-[6.5rem_minmax(0,1fr)] gap-x-3 px-4 pt-4 pb-3 text-xs sm:grid-cols-[8rem_minmax(0,1fr)]">
+    <div className="grid grid-cols-[6.5rem_minmax(0,1fr)] gap-x-3 px-4 pt-5 pb-3 text-xs sm:grid-cols-[8rem_minmax(0,1fr)]">
       <div className="relative" style={{ height }}>
-        <span>All events</span>
-        <span className="absolute top-0 right-0 text-muted-foreground">{compact(top)}</span>
+        {/* Each number is centred on the line it belongs to. */}
+        <span className="absolute top-0 -translate-y-1/2">All events</span>
+        <span className="absolute top-0 right-0 -translate-y-1/2 text-muted-foreground">{compact(top)}</span>
         {top % 2 === 0 && <span className="absolute top-1/2 right-0 -translate-y-1/2 text-muted-foreground">{compact(top / 2)}</span>}
       </div>
       <div ref={plot} className="cursor-crosshair border-t select-none" onKeyDown={onKeyDown}>
@@ -96,7 +97,7 @@ export function Timeline({ summary, from, to, onSelect, height = 144 }: Props) {
             title="Events over time"
             desc="Use the arrow keys to move between columns and Enter to open the period."
           >
-            <CartesianGrid vertical={false} horizontalValues={[top / 2]} />
+            <CartesianGrid vertical={false} horizontalValues={top % 2 === 0 ? [top / 2] : []} />
             <XAxis hide dataKey="time" />
             <YAxis hide domain={[0, top]} />
             <ChartTooltip
@@ -119,13 +120,13 @@ export function Timeline({ summary, from, to, onSelect, height = 144 }: Props) {
       {LANES.map((severity) => {
         const total = buckets.reduce((sum, b) => sum + b[severity], 0)
         return (
-          <div key={severity} className="col-span-2 grid grid-cols-subgrid">
-            <div className={`flex h-6 items-center gap-2 border-t ${total === 0 ? 'text-muted-foreground' : ''}`}>
+          <div key={severity} className="col-span-2 grid grid-cols-subgrid border-t">
+            <div className={`flex h-6 items-center gap-2 ${total === 0 ? 'text-muted-foreground' : ''}`}>
               <SeverityMark severity={severity} className={total === 0 ? 'opacity-40' : ''} />
               <span className="capitalize">{severity}</span>
               <span className="ml-auto">{compact(total)}</span>
             </div>
-            <ChartContainer config={CONFIG} className="aspect-auto h-6 w-full cursor-crosshair border-t select-none">
+            <ChartContainer config={CONFIG} className="aspect-auto h-6 w-full cursor-crosshair select-none">
               <BarChart {...handlers} accessibilityLayer={false}>
                 <XAxis hide dataKey="time" />
                 <YAxis hide domain={[0, 'dataMax']} />
@@ -145,7 +146,8 @@ export function Timeline({ summary, from, to, onSelect, height = 144 }: Props) {
           </div>
         )
       })}
-      <div className="relative col-start-2 h-6 border-t text-muted-foreground" aria-hidden>
+      <div className="col-span-2 grid grid-cols-subgrid border-t" aria-hidden>
+        <div className="relative col-start-2 h-6 text-muted-foreground">
         {[...labels].map(([time, label]) => (
           <span
             key={time}
@@ -155,6 +157,7 @@ export function Timeline({ summary, from, to, onSelect, height = 144 }: Props) {
             {label}
           </span>
         ))}
+        </div>
       </div>
     </div>
   )

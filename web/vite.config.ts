@@ -18,8 +18,8 @@ export default defineConfig({
   server: {
     https,
     proxy: {
-      // `secure: false`: do not verify the API's self-signed certificate. This only
-      // affects the local dev server; production has no proxy at all.
+      // Envoy from docker compose. `secure: false`: do not verify its certificate,
+      // which our own CA signed. This only affects the local dev server.
       '/api': { target: 'https://127.0.0.1:8443', secure: false },
     },
   },

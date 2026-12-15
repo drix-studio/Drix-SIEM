@@ -19,11 +19,44 @@ use crate::app::AppState;
 use crate::auth::CurrentUser;
 use crate::error::ApiError;
 
+/// The country of an address column, or '' (private, unknown, or no address).
+/// Looked up in ClickHouse's `siem.geo` dictionary, so it also works for old events.
+macro_rules! country {
+    ($column:literal) => {
+        concat!(
+            "if(",
+            $column,
+            " IS NULL, '', dictGetOrDefault('siem.geo', 'country', tuple(assumeNotNull(",
+            $column,
+            ")), ''))"
+        )
+    };
+}
+
+/// An attribute of `siem.intel` (`lists` or `category`) for an address column, or ''
+/// if the address is on no blocklist. Several values are separated by commas.
+macro_rules! intel {
+    ($column:literal, $attribute:literal) => {
+        concat!(
+            "if(",
+            $column,
+            " IS NULL, '', dictGetOrDefault('siem.intel', '",
+            $attribute,
+            "', tuple(assumeNotNull(",
+            $column,
+            ")), ''))"
+        )
+    };
+}
+pub(crate) use {country, intel};
+
 const DEFAULT_LIMIT: u32 = 100;
 const MAX_LIMIT: u32 = 500;
 const MAX_TEXT: usize = 256;
 /// For `parse_status`: everything that is not fully parsed.
 const INCOMPLETE: &str = "incomplete";
+/// What the default blocklists mean; see siem-detect's configuration.
+const INTEL_CATEGORIES: &[&str] = &["malicious", "botnet", "scanner", "tor"];
 
 /// Query string of `GET /api/events` and `GET /api/events/summary`.
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -61,6 +94,12 @@ pub struct SearchParams {
     pub min_severity: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub parse_status: Option<String>,
+    /// Two-letter country code of the source or the destination.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub country: Option<String>,
+    /// `listed` (on any blocklist) or a list category: malicious, botnet, scanner, tor.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub intel: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub limit: Option<u32>,
     /// `next_cursor` from the previous page.
@@ -105,6 +144,11 @@ pub struct EventRow {
     parse_status: String,
     tags: Vec<String>,
     attributes: BTreeMap<String, String>,
+    src_country: String,
+    dst_country: String,
+    /// Blocklists the address is on, comma-separated; '' for none.
+    src_lists: String,
+    dst_lists: String,
 }
 
 /// `::ffff:1.2.3.4` is how ClickHouse stores it; people expect `1.2.3.4`.
@@ -169,6 +213,8 @@ pub fn filters(p: &SearchParams) -> Result<Where, ApiError> {
     ];
     let mut params =
         vec![("from", p.from.timestamp_millis().to_string()), ("to", p.to.timestamp_millis().to_string())];
+    // Conditions without a parameter; `filter` holds on to `conditions`.
+    let mut fixed: Vec<&'static str> = Vec::new();
     let mut filter = |condition: &'static str, name: &'static str, value: String| {
         conditions.push(condition);
         params.push((name, value));
@@ -212,12 +258,52 @@ pub fn filters(p: &SearchParams) -> Result<Where, ApiError> {
         let Some(severity) = Severity::from_name(name) else { return bad("unknown severity") };
         filter("toInt8(severity) >= {severity:Int8}", "severity", severity.level().to_string());
     }
+    if let Some(code) = &p.country {
+        if code.len() != 2 || !code.chars().all(|c| c.is_ascii_uppercase()) {
+            return bad("country must be a two-letter code such as DK");
+        }
+        filter(
+            concat!(
+                "(",
+                country!("src_ip"),
+                " = {country:String} OR ",
+                country!("dst_ip"),
+                " = {country:String})"
+            ),
+            "country",
+            code.clone(),
+        );
+    }
     if p.parse_status.as_deref() == Some(INCOMPLETE) {
-        conditions.push("parse_status != 'parsed'");
+        fixed.push("parse_status != 'parsed'");
     } else if let Some(name) = &p.parse_status {
         let Some(status) = ParseStatus::from_name(name) else { return bad("unknown parse_status") };
         filter("parse_status = {parse_status:String}", "parse_status", status.as_str().to_owned());
     }
+    match p.intel.as_deref() {
+        None => {}
+        Some("listed") => fixed.push(concat!(
+            "(",
+            intel!("src_ip", "lists"),
+            " != '' OR ",
+            intel!("dst_ip", "lists"),
+            " != '')"
+        )),
+        Some(category) if INTEL_CATEGORIES.contains(&category) => filter(
+            concat!(
+                "(has(splitByChar(',', ",
+                intel!("src_ip", "category"),
+                "), {intel:String}) OR ",
+                "has(splitByChar(',', ",
+                intel!("dst_ip", "category"),
+                "), {intel:String}))"
+            ),
+            "intel",
+            category.to_owned(),
+        ),
+        Some(_) => return bad("intel must be listed, malicious, botnet, scanner or tor"),
+    }
+    conditions.extend(fixed);
     Ok(Where { sql: conditions.join(" AND "), params })
 }
 
@@ -244,12 +330,23 @@ fn build(p: &SearchParams) -> Result<SearchQuery, ApiError> {
     }
 
     let sql = format!(
-        "SELECT event_id, toUnixTimestamp64Milli(timestamp) AS timestamp_ms, \
-         toUnixTimestamp64Milli(ingested_at) AS ingested_at_ms, sender_ip, transport, host, source_type, \
-         event_category, event_type, severity, src_ip, src_port, dst_ip, dst_port, user, process, action, \
-         outcome, message, raw, parse_status, tags, attributes \
-         FROM siem.events WHERE {condition} \
-         ORDER BY timestamp DESC, event_id DESC LIMIT {{limit:UInt32}}"
+        concat!(
+            "SELECT event_id, toUnixTimestamp64Milli(timestamp) AS timestamp_ms, \
+             toUnixTimestamp64Milli(ingested_at) AS ingested_at_ms, sender_ip, transport, host, source_type, \
+             event_category, event_type, severity, src_ip, src_port, dst_ip, dst_port, user, process, action, \
+             outcome, message, raw, parse_status, tags, attributes, ",
+            country!("src_ip"),
+            " AS src_country, ",
+            country!("dst_ip"),
+            " AS dst_country, ",
+            intel!("src_ip", "lists"),
+            " AS src_lists, ",
+            intel!("dst_ip", "lists"),
+            " AS dst_lists \
+             FROM siem.events WHERE {condition} \
+             ORDER BY timestamp DESC, event_id DESC LIMIT {{limit:UInt32}}"
+        ),
+        condition = condition
     );
     Ok(SearchQuery { sql, params, limit: limit as usize })
 }
@@ -304,6 +401,9 @@ mod tests {
             serde_json::json!({ "min_severity": "HIGH" }),
             serde_json::json!({ "cursor": "1_2" }),
             serde_json::json!({ "q": "x".repeat(257) }),
+            serde_json::json!({ "country": "dk" }),
+            serde_json::json!({ "country": "DNK" }),
+            serde_json::json!({ "intel": "evil" }),
         ] {
             assert!(matches!(build(&params(extra.clone())), Err(ApiError::BadRequest(_))), "{extra}");
         }

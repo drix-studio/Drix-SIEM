@@ -7,8 +7,8 @@ import { Button } from '@/components/ui/button'
 import { Field, FieldError, FieldLabel } from '@/components/ui/field'
 import { Input } from '@/components/ui/input'
 import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover'
-import { type Filters, RANGES, type RelativeRange, toLocalInput } from '@/lib/filters'
-import { clock, shortDay, zone } from '@/lib/format'
+import { type Filters, RANGES, type RelativeRange, rangeLabel, toLocalInput } from '@/lib/filters'
+import { zone } from '@/lib/format'
 
 type Time = Pick<Filters, 'range' | 'from' | 'to'>
 
@@ -31,7 +31,7 @@ export function RangePicker({ value, loading, onChange, onRefresh }: Props) {
         <PopoverTrigger asChild>
           <Button variant="outline">
             <CalendarIcon aria-hidden className="text-muted-foreground" />
-            {label(value)}
+            {rangeLabel(value)}
             <ChevronDownIcon aria-hidden className="text-muted-foreground" />
           </Button>
         </PopoverTrigger>
@@ -94,13 +94,4 @@ function CustomRange({ value, onApply }: { value: Time; onApply: (time: Time) =>
       </div>
     </form>
   )
-}
-
-function label({ range, from, to }: Time): string {
-  if (range !== 'custom') return RANGES[range].label
-  const [start, end] = [new Date(from), new Date(to)]
-  if (Number.isNaN(start.getTime()) || Number.isNaN(end.getTime())) return 'Choose a period'
-  const sameDay = start.toDateString() === end.toDateString()
-  const year = start.getFullYear() === new Date().getFullYear() ? '' : ` ${start.getFullYear()}`
-  return `${shortDay(start)}${year}, ${clock(start)} – ${sameDay ? '' : `${shortDay(end)}, `}${clock(end)}`
 }

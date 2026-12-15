@@ -16,6 +16,9 @@ cert_file = "/etc/siem/tls/collector.crt"
 key_file = "/etc/siem/tls/collector.key"
 # Require client certificates (recommended for servers you control):
 # client_ca_file = "/etc/siem/tls/ca.crt"
+# TLS 1.3 only. Senders get the post-quantum key exchange (X25519MLKEM768) when
+# they support it and plain X25519 otherwise. To refuse the latter:
+# post_quantum_only = true
 
 # Optional; these are the defaults.
 [limits]

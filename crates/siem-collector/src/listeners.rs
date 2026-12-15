@@ -14,8 +14,6 @@ use anyhow::Context;
 use bytes::Bytes;
 use chrono::{DateTime, Utc};
 use futures_util::StreamExt;
-use rustls_pki_types::pem::PemObject;
-use rustls_pki_types::{CertificateDer, PrivateKeyDer};
 use siem_schema::Transport;
 use socket2::{Domain, Protocol, Socket, Type};
 use tokio::io::AsyncRead;
@@ -23,9 +21,6 @@ use tokio::net::{TcpListener, UdpSocket};
 use tokio::sync::{Semaphore, mpsc};
 use tokio::time::{sleep, timeout};
 use tokio_rustls::TlsAcceptor;
-use tokio_rustls::rustls::crypto::aws_lc_rs;
-use tokio_rustls::rustls::server::WebPkiClientVerifier;
-use tokio_rustls::rustls::{RootCertStore, ServerConfig};
 use tokio_util::codec::FramedRead;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
@@ -154,7 +149,17 @@ pub async fn run_tcp(listener: TcpListener, tls: Option<TlsAcceptor>, shared: Sh
                     // Without a time limit, idle half-open handshakes would use up
                     // every connection slot.
                     match timeout(Duration::from_secs(10), acceptor.accept(stream)).await {
-                        Ok(Ok(stream)) => read_stream(stream, sender, Transport::Tls, &conn).await,
+                        Ok(Ok(stream)) => {
+                            let session = stream.get_ref().1;
+                            let tls = siem_tls::describe(session);
+                            if siem_tls::is_post_quantum(session) {
+                                tracing::debug!(%sender, tls, "TLS connection");
+                            } else {
+                                conn.metrics.tls_without_post_quantum.add(1);
+                                tracing::info!(%sender, tls, "TLS connection without post-quantum key exchange");
+                            }
+                            read_stream(stream, sender, Transport::Tls, &conn).await
+                        }
                         Ok(Err(error)) => Err(error),
                         Err(_) => Err(io::Error::new(io::ErrorKind::TimedOut, "TLS handshake timed out")),
                     }
@@ -197,28 +202,16 @@ async fn read_stream(
     }
 }
 
+/// TLS 1.3 only. The post-quantum key exchange is preferred; plain X25519 is
+/// accepted as well unless `post_quantum_only` is set, because many devices that
+/// send syslog do not have ML-KEM yet.
 pub fn tls_acceptor(config: &Tls) -> anyhow::Result<TlsAcceptor> {
-    let load_certs = |path: &std::path::Path| -> anyhow::Result<Vec<CertificateDer<'static>>> {
-        CertificateDer::pem_file_iter(path)
-            .and_then(Iterator::collect)
-            .with_context(|| format!("reading certificates from {}", path.display()))
+    let kx = if config.post_quantum_only {
+        siem_tls::KeyExchange::PostQuantum
+    } else {
+        siem_tls::KeyExchange::PreferPostQuantum
     };
-    let provider = Arc::new(aws_lc_rs::default_provider());
-    let builder =
-        ServerConfig::builder_with_provider(Arc::clone(&provider)).with_safe_default_protocol_versions()?;
-    let builder = match &config.client_ca_file {
-        None => builder.with_no_client_auth(),
-        Some(path) => {
-            let mut roots = RootCertStore::empty();
-            for cert in load_certs(path)? {
-                roots.add(cert)?;
-            }
-            let verifier = WebPkiClientVerifier::builder_with_provider(Arc::new(roots), provider).build()?;
-            builder.with_client_cert_verifier(verifier)
-        }
-    };
-    let key = PrivateKeyDer::from_pem_file(&config.key_file)
-        .with_context(|| format!("reading private key from {}", config.key_file.display()))?;
-    let server = builder.with_single_cert(load_certs(&config.cert_file)?, key)?;
+    let server =
+        siem_tls::server_config(&config.cert_file, &config.key_file, config.client_ca_file.as_deref(), kx)?;
     Ok(TlsAcceptor::from(Arc::new(server)))
 }

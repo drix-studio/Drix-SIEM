@@ -13,6 +13,11 @@ export const ACTIONS: Record<string, string> = {
   'sessions.end_others': 'End other sessions',
   'user.add': 'Add account',
   'user.passwd': 'Reset password',
+  'alerts.view': 'View alerts',
+  'alert.view': 'Open alert',
+  'alert.update': 'Handle alert',
+  'devices.view': 'View devices',
+  'agent.download': 'Download agent',
 }
 
 export const actionName = (action: string) => ACTIONS[action] ?? action
@@ -38,6 +43,12 @@ export function describeDetail(entry: AuditEntry): string {
     const user = text(detail['user'])
     return [user && `User ${user}`, action && actionName(action)].filter(Boolean).join(' · ')
   }
+  if (entry.action === 'alert.update') {
+    const status = text(detail['status'])
+    return [status && `Status: ${words(status)}`, detail['note'] === true && 'added a note'].filter(Boolean).join(' · ')
+  }
+  if (entry.action === 'agent.download') return `${words(text(detail['system']))} installer for ${text(detail['server'])}`
+  if (entry.action === 'alerts.view') return words(text(detail['status']))
   return text(detail['username'])
 }
 

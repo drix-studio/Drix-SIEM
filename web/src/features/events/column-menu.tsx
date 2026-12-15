@@ -13,7 +13,7 @@ export function ColumnMenu({ hidden, onChange }: { hidden: Hidden; onChange: (id
   return (
     <DropdownMenu>
       <DropdownMenuTrigger asChild>
-        <Button variant="ghost" size="sm" className="hidden text-muted-foreground @2xl:inline-flex">
+        <Button variant="ghost" size="sm" className="-mr-2 hidden text-muted-foreground @2xl:inline-flex">
           <Columns3Icon aria-hidden /> Columns
         </Button>
       </DropdownMenuTrigger>

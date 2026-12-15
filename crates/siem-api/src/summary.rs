@@ -16,7 +16,7 @@ use siem_schema::Severity;
 use crate::app::AppState;
 use crate::auth::CurrentUser;
 use crate::error::ApiError;
-use crate::search::{SearchParams, Where, filters};
+use crate::search::{SearchParams, Where, country, filters, intel};
 
 /// Enough for a detailed chart, few enough that each step stays visible.
 const MAX_BUCKETS: i64 = 120;
@@ -53,6 +53,8 @@ struct Figures {
     hosts: u64,
     /// Not (completely) understood by a parser.
     unrecognised: u64,
+    /// With an address on a blocklist; the same events as the filter `intel=listed`.
+    listed: u64,
     #[serde(skip_serializing)]
     complete: u8,
 }
@@ -62,6 +64,9 @@ struct FacetValue {
     value: String,
     events: u64,
     last_seen: i64,
+    /// More about the value: for a blocklisted address, the lists it is on.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    note: String,
 }
 
 pub async fn summary(
@@ -153,50 +158,77 @@ async fn buckets(db: &ClickHouse, w: &Where, step_ms: i64) -> Result<Vec<Bucket>
 
 async fn figures(db: &ClickHouse, w: &Where) -> Result<Figures, ApiError> {
     let sql = format!(
-        "SELECT count() AS total, countIf(action = 'blocked') AS blocked, \
-         countIf(toInt8(severity) >= {}) AS high, uniqExact(host) AS hosts, \
-         countIf(parse_status != 'parsed') AS unrecognised, \
-         (SELECT min(timestamp) FROM siem.events) \
-             BETWEEN toDateTime64(1, 3, 'UTC') AND fromUnixTimestamp64Milli({{from:Int64}}, 'UTC') AS complete \
-         FROM siem.events WHERE {}",
-        Severity::High.level(),
-        w.sql
+        concat!(
+            "SELECT count() AS total, countIf(action = 'blocked') AS blocked, \
+             countIf(toInt8(severity) >= {high}) AS high, uniqExact(host) AS hosts, \
+             countIf(parse_status != 'parsed') AS unrecognised, \
+             countIf(",
+            intel!("src_ip", "lists"),
+            " != '' OR ",
+            intel!("dst_ip", "lists"),
+            " != '') AS listed, \
+             (SELECT min(timestamp) FROM siem.events) \
+                 BETWEEN toDateTime64(1, 3, 'UTC') AND fromUnixTimestamp64Milli({{from:Int64}}, 'UTC') AS complete \
+             FROM siem.events WHERE {condition}"
+        ),
+        high = Severity::High.level(),
+        condition = w.sql
     );
     let rows: Vec<Figures> = db.select(&sql, &w.params).await?;
     rows.into_iter().next().ok_or_else(|| anyhow::anyhow!("count query returned no row").into())
 }
 
 /// All facets in a single pass over the data: each event is turned into one
-/// (facet, value) pair per field, and those are counted.
+/// (facet, value, note) triple per field, and those are counted.
+///
+/// `country` is that of the other side: the source if it has a country (someone
+/// from outside reaching in), else the destination (a machine of ours reaching out).
+/// `listed` is whichever address is on a blocklist, with the lists as its note.
 async fn facets(db: &ClickHouse, w: &Where) -> Result<BTreeMap<String, Vec<FacetValue>>, ApiError> {
     #[derive(Deserialize)]
     struct Row {
         facet: String,
         value: String,
+        note: String,
         events: u64,
         last_seen: i64,
     }
     let sql = format!(
-        "SELECT pair.1 AS facet, pair.2 AS value, count() AS events, \
-         toUnixTimestamp64Milli(max(timestamp)) AS last_seen FROM ( \
-             SELECT timestamp, arrayJoin([ \
-                 ('category', toString(event_category)), ('action', toString(action)), \
-                 ('parse_status', toString(parse_status)), ('source_type', toString(source_type)), \
-                 ('host', toString(host)), ('event_type', toString(event_type)), ('user', user), \
-                 ('src_ip', ifNull(toString(src_ip), '')), ('dst_port', ifNull(toString(dst_port), '')) \
-             ]) AS pair FROM siem.events WHERE {} \
-         ) WHERE value != '' \
-         GROUP BY facet, value ORDER BY events DESC, value LIMIT {TOP} BY facet",
-        w.sql
+        concat!(
+            "SELECT triple.1 AS facet, triple.2 AS value, any(triple.3) AS note, count() AS events, \
+             toUnixTimestamp64Milli(max(timestamp)) AS last_seen FROM ( \
+                 SELECT timestamp, ",
+            country!("src_ip"),
+            " AS src_country, ",
+            intel!("src_ip", "lists"),
+            " AS src_lists, ",
+            intel!("dst_ip", "lists"),
+            " AS dst_lists, arrayJoin([ \
+                     ('category', toString(event_category), ''), ('action', toString(action), ''), \
+                     ('parse_status', toString(parse_status), ''), ('source_type', toString(source_type), ''), \
+                     ('host', toString(host), ''), ('event_type', toString(event_type), ''), ('user', user, ''), \
+                     ('src_ip', ifNull(toString(src_ip), ''), ''), ('dst_port', ifNull(toString(dst_port), ''), ''), \
+                     ('country', if(src_country != '', src_country, ",
+            country!("dst_ip"),
+            "), ''), \
+                     ('listed', if(src_lists != '', ifNull(toString(src_ip), ''), \
+                                if(dst_lists != '', ifNull(toString(dst_ip), ''), '')), \
+                                if(src_lists != '', src_lists, dst_lists)) \
+                 ]) AS triple FROM siem.events WHERE {condition} \
+             ) WHERE value != '' \
+             GROUP BY facet, value ORDER BY events DESC, value LIMIT {top} BY facet"
+        ),
+        condition = w.sql,
+        top = TOP
     );
     let mut facets: BTreeMap<String, Vec<FacetValue>> = BTreeMap::new();
-    for Row { facet, mut value, events, last_seen } in db.select(&sql, &w.params).await? {
-        if facet == "src_ip"
+    for Row { facet, mut value, note, events, last_seen } in db.select(&sql, &w.params).await? {
+        if matches!(facet.as_str(), "src_ip" | "listed")
             && let Ok(ip) = value.parse::<IpAddr>()
         {
             value = ip.to_canonical().to_string();
         }
-        facets.entry(facet).or_default().push(FacetValue { value, events, last_seen });
+        facets.entry(facet).or_default().push(FacetValue { value, events, last_seen, note });
     }
     Ok(facets)
 }

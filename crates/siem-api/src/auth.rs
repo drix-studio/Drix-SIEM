@@ -195,10 +195,45 @@ impl FromRequestParts<Arc<AppState>> for CurrentUser {
         let token = token_from(&parts.headers).ok_or(ApiError::Unauthorized)?;
         let username =
             state.store.session_username(token, Utc::now()).await?.ok_or(ApiError::Unauthorized)?;
+        let ClientIp(ip) = ClientIp::from_request_parts(parts, state).await?;
+        Ok(CurrentUser { username, session: token, ip })
+    }
+}
+
+/// Set by the Envoy proxy to the address it accepted the connection from. It
+/// replaces whatever the browser sent under that name.
+pub const CLIENT_IP_HEADER: &str = "x-siem-client-ip";
+
+/// The address of the person, not of the proxy in front of the API. The login
+/// throttle and the audit log use it.
+#[derive(Debug, Clone, Copy)]
+pub struct ClientIp(pub IpAddr);
+
+impl FromRequestParts<Arc<AppState>> for ClientIp {
+    type Rejection = ApiError;
+
+    async fn from_request_parts(parts: &mut Parts, state: &Arc<AppState>) -> Result<Self, ApiError> {
         let ConnectInfo(peer) = ConnectInfo::<SocketAddr>::from_request_parts(parts, state)
             .await
             .map_err(|e| anyhow!("no peer address: {e}"))?;
-        Ok(CurrentUser { username, session: token, ip: peer.ip().to_canonical() })
+        Ok(ClientIp(client_ip(&state.trusted_proxies, peer.ip(), &parts.headers)))
+    }
+}
+
+/// The header is believed only on connections from a trusted proxy. From anyone
+/// else it would be a way to dodge the login throttle or to fake the audit log.
+pub fn client_ip(trusted_proxies: &[IpAddr], peer: IpAddr, headers: &HeaderMap) -> IpAddr {
+    let peer = peer.to_canonical();
+    if !trusted_proxies.iter().any(|proxy| proxy.to_canonical() == peer) {
+        return peer;
+    }
+    let forwarded = headers.get(CLIENT_IP_HEADER).and_then(|v| v.to_str().ok());
+    match forwarded.and_then(|v| v.trim().parse::<IpAddr>().ok()) {
+        Some(ip) => ip.to_canonical(),
+        None => {
+            tracing::warn!(%peer, "request from the proxy without a valid {CLIENT_IP_HEADER} header");
+            peer
+        }
     }
 }
 
@@ -217,10 +252,9 @@ pub struct Me {
 
 pub async fn login(
     State(state): State<Arc<AppState>>,
-    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    ClientIp(ip): ClientIp,
     Json(request): Json<LoginRequest>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let ip = peer.ip().to_canonical();
     if validate_username(&request.username).is_err() || request.password.len() > MAX_PASSWORD_BYTES {
         return Err(ApiError::BadCredentials);
     }

@@ -11,6 +11,7 @@ use axum::extract::connect_info::MockConnectInfo;
 use axum::http::{Request, Response, StatusCode, header};
 use http_body_util::BodyExt;
 use serde_json::{Value, json};
+use sha2::Digest;
 use siem_api::app::{AppState, router};
 use siem_api::auth::hash_password;
 use siem_api::store::{AuditFilter, Store};
@@ -35,13 +36,29 @@ fn row(n: u32) -> Value {
         "host": "gw", "source_type": "unifi", "event_category": "network", "event_type": "x",
         "severity": "low", "src_ip": "::ffff:1.2.3.4", "src_port": 1, "dst_ip": null, "dst_port": null,
         "user": "", "process": "", "action": "blocked", "outcome": "unknown", "message": "<script>",
-        "raw": "r", "parse_status": "parsed", "tags": [], "attributes": { "a": "b" }
+        "raw": "r", "parse_status": "parsed", "tags": [], "attributes": { "a": "b" },
+        "src_country": "NL", "dst_country": "", "src_lists": "cins", "dst_lists": ""
     })
 }
 
+const ALERT: &str = "0190c6b0-0000-7000-8000-00000000a1e7";
+
 /// Canned results, chosen by what the query asks for.
 fn answer(sql: &str) -> String {
-    let rows = if sql.contains("AS level") {
+    let rows = if sql.contains("siem.alerts") {
+        vec![json!({
+            "alert_id": ALERT, "rule_id": "login-brute-force", "rule_name": "Password guessing",
+            "severity": "high", "summary": "12 failed logins from 1.2.3.4", "description": "Someone guesses.",
+            "entity": { "src_ip": "1.2.3.4" }, "first_seen_ms": 1_797_000_000_000_i64,
+            "last_seen_ms": 1_797_000_060_000_i64, "hits": 12, "event_ids": [], "mitre": ["T1110"]
+        })]
+    } else if sql.contains("host_hourly") {
+        vec![json!({
+            "host": "gw", "source_type": "unifi", "address": "192.168.1.1", "transport": "udp",
+            "first_seen_ms": 1_797_000_000_000_i64, "last_seen_ms": 1_797_000_000_000_i64,
+            "active_hours": 20, "hours": [[1_797_000_000_i64, 4]]
+        })]
+    } else if sql.contains("AS level") {
         vec![
             json!({ "time": 1_797_000_000_000_i64, "level": 2, "events": 7 }),
             json!({ "time": 1_797_000_000_000_i64, "level": 5, "events": 1 }),
@@ -49,11 +66,14 @@ fn answer(sql: &str) -> String {
         ]
     } else if sql.contains("arrayJoin") {
         vec![
-            json!({ "facet": "src_ip", "value": "::ffff:1.2.3.4", "events": 9, "last_seen": 1_797_000_000_000_i64 }),
-            json!({ "facet": "host", "value": "gw", "events": 11, "last_seen": 1_797_000_000_000_i64 }),
+            json!({ "facet": "src_ip", "value": "::ffff:1.2.3.4", "note": "", "events": 9, "last_seen": 1_797_000_000_000_i64 }),
+            json!({ "facet": "host", "value": "gw", "note": "", "events": 11, "last_seen": 1_797_000_000_000_i64 }),
+            json!({ "facet": "listed", "value": "::ffff:1.2.3.4", "note": "cins", "events": 9, "last_seen": 1_797_000_000_000_i64 }),
         ]
     } else if sql.contains("uniqExact") {
-        vec![json!({ "total": 11, "blocked": 4, "high": 1, "hosts": 1, "unrecognised": 0, "complete": 0 })]
+        vec![
+            json!({ "total": 11, "blocked": 4, "high": 1, "hosts": 1, "unrecognised": 0, "listed": 9, "complete": 0 }),
+        ]
     } else {
         (0..3).map(row).collect()
     };
@@ -61,6 +81,18 @@ fn answer(sql: &str) -> String {
 }
 
 async fn api() -> Api {
+    api_with(vec![]).await
+}
+
+async fn api_with(trusted_proxies: Vec<std::net::IpAddr>) -> Api {
+    build(trusted_proxies, None).await
+}
+
+/// Requests come from 10.0.0.7.
+async fn build(
+    trusted_proxies: Vec<std::net::IpAddr>,
+    agents: Option<siem_api::agents::AgentsConfig>,
+) -> Api {
     let queries = Arc::new(Mutex::new(Vec::new()));
     let log = Arc::clone(&queries);
     let stub = Router::new().fallback(move |sql: String| {
@@ -84,7 +116,7 @@ async fn api() -> Api {
     let clickhouse = ClickHouse::new(&config, Duration::from_secs(5)).unwrap();
     let store = Store::in_memory().unwrap();
     store.add_user("ana", &hash_password(PASSWORD).unwrap()).await.unwrap();
-    let app = router(AppState::new(store.clone(), clickhouse).unwrap(), dir.path())
+    let app = router(AppState::new(store.clone(), clickhouse, trusted_proxies, agents).unwrap(), dir.path())
         .layer(MockConnectInfo(SocketAddr::from(([10, 0, 0, 7], 1234))));
     Api { app, store, queries, _dir: dir }
 }
@@ -168,6 +200,41 @@ async fn wrong_password_and_unknown_user_look_the_same_and_are_audited() {
     assert_eq!(log[0].ip, "10.0.0.7");
 }
 
+async fn login_from(api: &Api, client_ip: &str) -> StatusCode {
+    let request = Request::post("/api/auth/login")
+        .header(header::CONTENT_TYPE, "application/json")
+        .header("x-siem-request", "1")
+        .header("x-siem-client-ip", client_ip);
+    let body = json!({ "username": "ana", "password": "wrong password" }).to_string();
+    api.send(request.body(Body::from(body)).unwrap()).await.status()
+}
+
+#[tokio::test]
+async fn the_client_address_header_is_only_believed_from_the_proxy() {
+    // Straight from a browser, the header is a forgery: it must neither show up in
+    // the audit log nor give each attempt a fresh throttle bucket.
+    let direct = api().await;
+    for n in 0..6 {
+        login_from(&direct, &format!("192.0.2.{n}")).await;
+    }
+    let log = direct.store.audit_entries(AuditFilter::newest(50)).await.unwrap();
+    assert!(log.iter().all(|e| e.ip == "10.0.0.7"));
+    assert!(log.iter().any(|e| e.outcome == "throttled"));
+
+    // Behind Envoy, the header is the person's address, and each has its own bucket.
+    let proxied = api_with(vec![[10, 0, 0, 7].into()]).await;
+    for n in 0..6 {
+        assert_eq!(login_from(&proxied, &format!("192.0.2.{n}")).await, StatusCode::UNAUTHORIZED);
+    }
+    let log = proxied.store.audit_entries(AuditFilter::newest(50)).await.unwrap();
+    assert_eq!(log.len(), 6);
+    assert!(log.iter().any(|e| e.ip == "192.0.2.5"));
+    // A missing or broken header falls back to the proxy's address.
+    login_from(&proxied, "not an address").await;
+    let log = proxied.store.audit_entries(AuditFilter::newest(1)).await.unwrap();
+    assert_eq!(log[0].ip, "10.0.0.7");
+}
+
 #[tokio::test]
 async fn brute_force_is_throttled_even_with_the_right_password() {
     let api = api().await;
@@ -190,6 +257,10 @@ async fn search_pages_converts_and_audits() {
     let result = body(response).await;
     assert_eq!(result["events"].as_array().unwrap().len(), 2);
     assert_eq!(result["events"][0]["src_ip"], "1.2.3.4");
+    assert_eq!(
+        (&result["events"][0]["src_country"], &result["events"][0]["src_lists"]),
+        (&json!("NL"), &json!("cins"))
+    );
     assert_eq!(result["events"][0]["timestamp"], "2026-12-11T14:40:00.000Z");
     let cursor = result["next_cursor"].as_str().unwrap();
     assert_eq!(cursor, "1796999999999_0190c6b0-0000-7000-8000-000000000001");
@@ -217,6 +288,11 @@ async fn summary_describes_the_same_filters_and_is_audited() {
     assert_eq!(summary["figures"]["blocked"], 4);
     assert_eq!(summary["previous"], Value::Null, "no comparison with a period we have no data for");
     assert_eq!(summary["facets"]["src_ip"][0]["value"], "1.2.3.4");
+    assert_eq!(
+        summary["facets"]["listed"][0],
+        json!({ "value": "1.2.3.4", "note": "cins", "events": 9, "last_seen": 1_797_000_000_000_i64 })
+    );
+    assert_eq!(summary["figures"]["listed"], 9);
     assert!(api.queries.lock().unwrap().iter().all(|sql| sql.contains("dst_port = {port:UInt16}")));
     assert_eq!(api.store.audit_entries(AuditFilter::newest(1)).await.unwrap()[0].action, "events.summary");
 
@@ -323,4 +399,152 @@ async fn the_audit_log_can_be_filtered_and_paged() {
     assert_eq!(logins["entries"].as_array().unwrap().len(), 2);
     let bad = api.get("/api/audit?limit=1000", &cookie).await;
     assert_eq!(bad.status(), StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn alerts_are_handled_with_a_history_and_audited() {
+    let api = api().await;
+    let cookie = api.session().await;
+    let list = body(api.get("/api/alerts", &cookie).await).await;
+    assert_eq!(list["alerts"][0]["status"], "new");
+    assert_eq!(list["alerts"][0]["first_seen"], "2026-12-11T14:40:00.000Z");
+    assert_eq!(list["counts"]["new"], 1);
+
+    let path = format!("/api/alerts/{ALERT}");
+    for bad in [json!({}), json!({ "status": "done" }), json!({ "note": "x".repeat(4001) })] {
+        assert_eq!(api.post(&path, &cookie, bad).await.status(), StatusCode::BAD_REQUEST);
+    }
+    let changed =
+        api.post(&path, &cookie, json!({ "status": "investigating", "note": "Checking the gateway" })).await;
+    assert_eq!(changed.status(), StatusCode::OK);
+    let changed = body(changed).await;
+    assert_eq!(changed["alert"]["status"], "investigating");
+    assert_eq!(changed["alert"]["status_by"], "ana");
+    assert_eq!(changed["activity"][0]["note"], "Checking the gateway");
+
+    // Closed alerts leave the default (open) list but are still counted.
+    api.post(&path, &cookie, json!({ "status": "false_positive" })).await;
+    let open = body(api.get("/api/alerts", &cookie).await).await;
+    assert_eq!(open["alerts"].as_array().unwrap().len(), 0);
+    assert_eq!(open["counts"]["false_positive"], 1);
+    let closed = body(api.get("/api/alerts?status=closed", &cookie).await).await;
+    assert_eq!(closed["alerts"].as_array().unwrap().len(), 1);
+    assert_eq!(api.get("/api/alerts?status=nonsense", &cookie).await.status(), StatusCode::BAD_REQUEST);
+    // Without the CSRF header, nothing changes.
+    let request = Request::post(&path)
+        .header(header::CONTENT_TYPE, "application/json")
+        .header(header::COOKIE, &cookie)
+        .body(Body::from(json!({ "status": "new" }).to_string()))
+        .unwrap();
+    assert_eq!(api.send(request).await.status(), StatusCode::FORBIDDEN);
+
+    let actions: Vec<String> = api
+        .store
+        .audit_entries(AuditFilter::newest(20))
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|e| e.action)
+        .collect();
+    assert_eq!(actions.iter().filter(|a| *a == "alert.update").count(), 2);
+    assert!(actions.contains(&"alerts.view".to_owned()));
+}
+
+#[tokio::test]
+async fn devices_show_when_they_were_last_heard_from() {
+    let api = api().await;
+    let cookie = api.session().await;
+    let devices = body(api.get("/api/devices", &cookie).await).await;
+    let gw = &devices[0];
+    assert_eq!((&gw["host"], &gw["status"], &gw["agent"]), (&json!("gw"), &json!("quiet"), &json!(false)));
+    assert_eq!(gw["hourly"].as_array().unwrap().len(), 24);
+    assert_eq!(api.get("/api/devices", "").await.status(), StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn installers_contain_the_agent_the_ca_and_a_certified_address() {
+    use base64::Engine;
+    use std::io::Read;
+
+    let dir = tempfile::tempdir().unwrap();
+    for (path, content) in [
+        ("linux-x86_64/siem-agent", "agent for x86"),
+        ("linux-aarch64/siem-agent", "agent for arm"),
+        ("windows-x86_64/siem-agent.exe", "agent for windows"),
+    ] {
+        let path = dir.path().join(path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, content).unwrap();
+    }
+    let key = rcgen::KeyPair::generate().unwrap();
+    let names = vec!["collector".to_owned(), "siem.lab".to_owned(), "192.168.1.20".to_owned()];
+    let cert = rcgen::CertificateParams::new(names).unwrap().self_signed(&key).unwrap();
+    std::fs::write(dir.path().join("collector.crt"), cert.pem()).unwrap();
+    std::fs::write(
+        dir.path().join("ca.crt"),
+        "-----BEGIN CERTIFICATE-----\nTESTCA\n-----END CERTIFICATE-----\n",
+    )
+    .unwrap();
+    let config = siem_api::agents::AgentsConfig {
+        dir: dir.path().to_owned(),
+        ca_file: dir.path().join("ca.crt"),
+        collector_cert_file: dir.path().join("collector.crt"),
+        port: 6514,
+    };
+    let api = build(vec![], Some(config)).await;
+    let cookie = api.session().await;
+
+    let info = body(api.get("/api/agent", &cookie).await).await;
+    assert_eq!(info["servers"], json!(["siem.lab", "192.168.1.20"]), "Docker-only names are left out");
+    assert_eq!(info["systems"], json!(["linux", "windows"]));
+
+    let bad = api.get("/api/agent/installer?system=linux&server=evil.example", &cookie).await;
+    assert_eq!(bad.status(), StatusCode::BAD_REQUEST, "only names from the certificate");
+    let bad = api.get("/api/agent/installer?system=macos&server=siem.lab", &cookie).await;
+    assert_eq!(bad.status(), StatusCode::BAD_REQUEST);
+
+    let response = api.get("/api/agent/installer?system=linux&server=siem.lab", &cookie).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(
+        response.headers()[header::CONTENT_DISPOSITION].to_str().unwrap().contains("install-drix-agent.sh")
+    );
+    let script =
+        String::from_utf8(response.into_body().collect().await.unwrap().to_bytes().to_vec()).unwrap();
+    assert!(script.contains("SERVER='siem.lab:6514'"));
+    assert!(script.contains("TESTCA"));
+    assert!(!script.contains("{{"), "every placeholder is filled in");
+    // The x86 payload unpacks to exactly the agent, and its checksum is in the script.
+    let payload = script
+        .split("agent_x86_64() {\n    cat <<'PAYLOAD'\n")
+        .nth(1)
+        .unwrap()
+        .split("\nPAYLOAD")
+        .next()
+        .unwrap();
+    let packed = base64::engine::general_purpose::STANDARD.decode(payload.replace('\n', "")).unwrap();
+    let mut agent = String::new();
+    flate2::read::GzDecoder::new(packed.as_slice()).read_to_string(&mut agent).unwrap();
+    assert_eq!(agent, "agent for x86");
+    let sha: String = sha2::Sha256::digest(b"agent for x86").iter().map(|b| format!("{b:02x}")).collect();
+    assert!(script.contains(&sha));
+
+    let windows = api.get("/api/agent/installer?system=windows&server=192.168.1.20", &cookie).await;
+    assert!(
+        windows.headers()[header::CONTENT_DISPOSITION].to_str().unwrap().contains("drix-agent-windows.zip")
+    );
+    let windows = windows.into_body().collect().await.unwrap().to_bytes();
+    let mut zip = zip::ZipArchive::new(std::io::Cursor::new(windows.to_vec())).unwrap();
+    let mut exe = String::new();
+    zip.by_name("drix-agent.exe").unwrap().read_to_string(&mut exe).unwrap();
+    assert_eq!(exe, "agent for windows");
+    let mut script = Vec::new();
+    zip.by_name("install-drix-agent.ps1").unwrap().read_to_end(&mut script).unwrap();
+    assert!(script.starts_with("\u{feff}".as_bytes()), "PowerShell needs a byte order mark for UTF-8");
+    let script = String::from_utf8(script).unwrap();
+    assert!(script.contains("$Server = '192.168.1.20:6514'\r\n"));
+    let sha: String = sha2::Sha256::digest(b"agent for windows").iter().map(|b| format!("{b:02x}")).collect();
+    assert!(script.contains(&sha) && !script.contains("{{"));
+
+    let log = api.store.audit_entries(AuditFilter::newest(5)).await.unwrap();
+    assert_eq!(log.iter().filter(|e| e.action == "agent.download").count(), 2);
 }

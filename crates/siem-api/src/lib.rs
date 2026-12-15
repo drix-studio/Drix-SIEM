@@ -1,4 +1,4 @@
-//! The web API: login, sessions, audit log and event search. Also serves the
+//! The web API: login, sessions, audit log, event search, alerts and devices. Also serves the
 //! built frontend, so browser and API share one origin and no CORS is needed.
 //!
 //! Two databases, on purpose:
@@ -8,11 +8,15 @@
 //!   whoever gets into ClickHouse still cannot touch accounts or the audit log.
 
 pub mod account;
+pub mod agents;
+pub mod alerts;
 pub mod app;
 pub mod audit;
 pub mod auth;
 pub mod config;
+pub mod devices;
 pub mod error;
+pub mod intel;
 pub mod search;
 pub mod store;
 pub mod summary;

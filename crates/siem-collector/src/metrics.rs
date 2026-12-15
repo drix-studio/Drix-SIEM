@@ -22,6 +22,7 @@ counters! {
     dropped_rate_limited,
     dropped_queue_full,
     rejected_senders,
+    tls_without_post_quantum,
     parsed,
     partial,
     unparsed,

@@ -1,4 +1,4 @@
-//! SQLite storage for users, sessions and the audit log.
+//! SQLite storage for users, sessions, the audit log, and what people did with alerts.
 
 use std::path::Path;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -45,6 +45,23 @@ const SCHEMA: &str = "
         BEGIN SELECT RAISE(ABORT, 'audit_log is append-only'); END;
     CREATE TRIGGER IF NOT EXISTS audit_no_delete BEFORE DELETE ON audit_log
         BEGIN SELECT RAISE(ABORT, 'audit_log is append-only'); END;
+
+    -- The alerts themselves are in ClickHouse. Here: status changes and notes, also
+    -- append-only, so an alert's history shows who decided what and when.
+    CREATE TABLE IF NOT EXISTS alert_activity (
+        id       INTEGER PRIMARY KEY AUTOINCREMENT,
+        alert_id TEXT NOT NULL,
+        at       INTEGER NOT NULL,
+        username TEXT NOT NULL,
+        -- The new status, or NULL when only a note was added.
+        status   TEXT,
+        note     TEXT NOT NULL
+    ) STRICT;
+    CREATE INDEX IF NOT EXISTS alert_activity_by_alert ON alert_activity (alert_id, id);
+    CREATE TRIGGER IF NOT EXISTS alert_activity_no_update BEFORE UPDATE ON alert_activity
+        BEGIN SELECT RAISE(ABORT, 'alert_activity is append-only'); END;
+    CREATE TRIGGER IF NOT EXISTS alert_activity_no_delete BEFORE DELETE ON alert_activity
+        BEGIN SELECT RAISE(ABORT, 'alert_activity is append-only'); END;
 ";
 
 /// Sessions end after this long without a request...
@@ -78,6 +95,15 @@ pub struct AuditEntry {
     pub action: String,
     pub outcome: String,
     pub detail: String,
+}
+
+/// A status change or note on an alert.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AlertActivity {
+    pub at: DateTime<Utc>,
+    pub username: String,
+    pub status: Option<String>,
+    pub note: String,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -328,6 +354,68 @@ impl Store {
         })
         .await
     }
+
+    pub async fn add_alert_activity(
+        &self,
+        alert_id: &str,
+        username: &str,
+        status: Option<&str>,
+        note: &str,
+    ) -> anyhow::Result<()> {
+        let (alert_id, username) = (alert_id.to_owned(), username.to_owned());
+        let (status, note) = (status.map(str::to_owned), note.to_owned());
+        self.run(move |db| {
+            db.execute(
+                "INSERT INTO alert_activity (alert_id, at, username, status, note) VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![alert_id, Utc::now().timestamp_millis(), username, status, note],
+            )
+        })
+        .await
+        .map(drop)
+    }
+
+    /// Oldest first.
+    pub async fn alert_activity(&self, alert_id: &str) -> anyhow::Result<Vec<AlertActivity>> {
+        let alert_id = alert_id.to_owned();
+        self.run(move |db| {
+            db.prepare(
+                "SELECT at, username, status, note FROM alert_activity WHERE alert_id = ?1 ORDER BY id",
+            )?
+            .query_map(params![alert_id], |row| {
+                Ok(AlertActivity {
+                    at: DateTime::from_timestamp_millis(row.get(0)?).unwrap_or_default(),
+                    username: row.get(1)?,
+                    status: row.get(2)?,
+                    note: row.get(3)?,
+                })
+            })?
+            .collect()
+        })
+        .await
+    }
+
+    /// The latest status of every alert that has one, with who set it and when.
+    pub async fn alert_statuses(&self) -> anyhow::Result<std::collections::HashMap<String, AlertActivity>> {
+        self.run(|db| {
+            db.prepare(
+                "SELECT alert_id, at, username, status, note FROM alert_activity
+                 WHERE id IN (SELECT max(id) FROM alert_activity WHERE status IS NOT NULL GROUP BY alert_id)",
+            )?
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    AlertActivity {
+                        at: DateTime::from_timestamp_millis(row.get(1)?).unwrap_or_default(),
+                        username: row.get(2)?,
+                        status: row.get(3)?,
+                        note: row.get(4)?,
+                    },
+                ))
+            })?
+            .collect()
+        })
+        .await
+    }
 }
 
 #[cfg(test)]
@@ -374,6 +462,21 @@ mod tests {
         assert!(store.set_password("ana", "newer", None).await.unwrap());
         assert!(store.sessions("ana", [8; 32], now).await.unwrap().is_empty());
         assert!(!store.set_password("nobody", "x", None).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn alert_history_keeps_every_step() {
+        let store = Store::in_memory().unwrap();
+        store.add_alert_activity("a1", "ana", Some("investigating"), "").await.unwrap();
+        store.add_alert_activity("a1", "bo", None, "It was the backup job").await.unwrap();
+        store.add_alert_activity("a1", "bo", Some("false_positive"), "").await.unwrap();
+        store.add_alert_activity("a2", "ana", None, "looking").await.unwrap();
+        let statuses = store.alert_statuses().await.unwrap();
+        assert_eq!(statuses.len(), 1, "a note alone sets no status");
+        assert_eq!(statuses.get("a1").unwrap().status.as_deref(), Some("false_positive"));
+        assert_eq!(store.alert_activity("a1").await.unwrap().len(), 3);
+        assert!(store.run(|db| db.execute("DELETE FROM alert_activity", [])).await.is_err());
+        assert!(store.run(|db| db.execute("UPDATE alert_activity SET note = 'x'", [])).await.is_err());
     }
 
     #[tokio::test]

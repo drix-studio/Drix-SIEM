@@ -9,7 +9,8 @@
 #   restart            restart, for example after changing a configuration file
 #   status             is it running, and are logs arriving?
 #   open               open the web page
-#   logs [service]     follow the service logs (clickhouse, collector, api)
+#   logs [service]     follow the service logs (clickhouse, collector, detect, api, proxy)
+#   mac-logs on|off    send this Mac's own security events to the SIEM
 #   samples            send made-up UniFi events to try it out
 #   add-user [name]    create an account
 #   password [name]    change a password and end that user's sessions
@@ -23,7 +24,7 @@ url=https://localhost:8443
 export DOCKER_CLI_HINTS=false # no advertisements after errors
 
 fail() { printf 'Error: %s\n' "$*" >&2; exit 1; }
-usage() { sed -n '2,20s/^# \{0,1\}//p' start.sh; }
+usage() { sed -n '2,21s/^# \{0,1\}//p' start.sh; }
 
 check_docker() {
     command -v docker >/dev/null || fail "Docker is not installed. See https://docs.docker.com/get-docker/"
@@ -42,12 +43,22 @@ check_docker() {
 check_installed() {
     [ -s secrets/api.crt ] || fail "not installed yet. Run ./install.sh first."
     check_docker
+    if [ ! -s secrets/proxy.crt ]; then
+        # Installed before Envoy was added: issue its certificate (and renew the
+        # others) with the names chosen at install time. Passwords are kept.
+        echo "Creating the certificate for the Envoy proxy..."
+        # shellcheck disable=SC2046 # the names are separated by spaces on purpose
+        scripts/bootstrap.sh $( [ ! -f .env ] || sed -n 's/^SIEM_CERT_NAMES=//p' .env | tail -n 1) >/dev/null
+    fi
     if ! openssl x509 -in secrets/api.crt -noout -checkend $((30 * 86400)) >/dev/null; then
         echo "Warning: the certificates expire within 30 days. Run ./install.sh to renew them."
     fi
 }
 
-is_up() { curl -fsS --max-time 3 --cacert secrets/ca.crt "$url/healthz" >/dev/null 2>&1; }
+# Asks the API container to open the page through Envoy, the way a browser does.
+# Not curl on this machine: the one in macOS cannot do post-quantum TLS.
+probe() { docker compose exec -T api siem-api probe proxy:8443 2>/dev/null; }
+is_up() { probe >/dev/null; }
 
 up() { # up [docker compose options]
     if ! docker compose up -d "$@"; then
@@ -61,7 +72,7 @@ up() { # up [docker compose options]
         sleep 1
     done
     docker compose ps -a
-    fail "the web page does not respond. See: ./start.sh logs api"
+    fail "the web page does not respond. See: ./start.sh logs api (or proxy)"
 }
 
 ask_name() { # ask_name <name or empty>
@@ -79,7 +90,13 @@ need_running() { is_up || fail "the SIEM is not running. Start it with: ./start.
 
 status() {
     docker compose ps -a --format 'table {{.Service}}\t{{.Status}}'
-    if is_up; then echo "Web page: $url"; else echo "Web page: not responding"; fi
+    local tls
+    if tls=$(probe); then
+        echo "Web page: $url"
+        echo "Encryption: $tls"
+    else
+        echo "Web page: not responding"
+    fi
     local totals waiting
     totals=$(docker compose logs --no-log-prefix --no-color collector 2>/dev/null | grep 'totals since start' | tail -n 1 || true)
     if [ -n "$totals" ]; then
@@ -94,6 +111,7 @@ status() {
     if [ "${waiting:-0}" -gt 0 ]; then
         echo "Batches on disk, not in ClickHouse: $((waiting)). See the README about the spool."
     fi
+    if [ "$(uname)" = Darwin ]; then scripts/mac-logs.sh status; fi
 }
 
 open_page() {
@@ -119,7 +137,10 @@ run() {
         status) status ;;
         open) open_page ;;
         logs) docker compose logs --tail 100 --follow "$@" ;;
+        mac-logs) scripts/mac-logs.sh "${1:-status}" ;;
         samples) need_running; scripts/send-samples.sh ;;
+        toggle-mac-logs) # used by the menu
+            if scripts/mac-logs.sh status | grep -q 'off$'; then scripts/mac-logs.sh on; else scripts/mac-logs.sh off; fi ;;
         add-user) need_running; ask_name "${1:-}"; siem_api user add "$name" ;;
         password) need_running; ask_name "${1:-}"; siem_api user passwd "$name" ;;
         users) need_running; siem_api user list ;;
@@ -138,12 +159,14 @@ menu() {
  3) Service logs       8) Start / restart
  4) Send sample logs   9) Rebuild after code changes
  5) Add an account     0) Stop the SIEM
+ m) Logs from this Mac: turn on or off
  q) Quit (the SIEM keeps running)
 TEXT
         read -r -p "> " choice || return 0
         case "$choice" in
             1) command=status ;; 2) command=open ;; 3) command=logs ;; 4) command=samples ;; 5) command=add-user ;;
             6) command=password ;; 7) command=audit ;; 8) command=restart ;; 9) command=update ;; 0) command=stop ;;
+            m | M) command=toggle-mac-logs ;;
             q | Q) return 0 ;;
             *) echo "Choose one of the options."; continue ;;
         esac

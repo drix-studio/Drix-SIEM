@@ -59,7 +59,7 @@ export function DataTable<T extends object>(props: Props<T>) {
           return (
             <Fragment key={row.id}>
               {startsGroup && (
-                <TableRow className="hover:bg-transparent">
+                <TableRow className="border-b-0 hover:bg-transparent">
                   {/* Two columns are always shown. Spanning more would add empty ones where the
                       others are hidden. */}
                   <TableHead colSpan={2} scope="rowgroup" className="h-10 overflow-visible px-4 pb-1.5 align-bottom text-xs whitespace-nowrap">
@@ -70,7 +70,9 @@ export function DataTable<T extends object>(props: Props<T>) {
               <TableRow
                 data-row
                 data-state={row.id === selected ? 'selected' : undefined}
-                className={onOpen && 'cursor-pointer'}
+                // The line under a heading belongs to this row: Safari only draws a row's border
+                // under the cells it has, and a heading has fewer.
+                className={cn(startsGroup && 'border-t', onOpen && 'cursor-pointer')}
                 onClick={onOpen && (() => onOpen(row.original))}
               >
                 {row.getVisibleCells().map((cell) => (

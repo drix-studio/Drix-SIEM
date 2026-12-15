@@ -3,7 +3,7 @@ import { useState } from 'react'
 import { SeverityMark } from '@/components/severity'
 import { SEVERITIES, type Severity, type Summary } from '@/lib/api'
 import type { Field, Filters } from '@/lib/filters'
-import { compact, service, words } from '@/lib/format'
+import { compact, countryName, listNames, service, words } from '@/lib/format'
 
 const PARSING: Record<string, string> = {
   parsed: 'Fully understood',
@@ -24,6 +24,8 @@ const FACETS: FacetConfig[] = [
   { facet: 'category', field: 'category', title: 'Category', text: words },
   { facet: 'action', field: 'action', title: 'Action', text: words },
   { facet: 'src_ip', field: 'ip', title: 'Source address', mono: true },
+  { facet: 'country', field: 'country', title: 'Country', text: countryName },
+  { facet: 'listed', field: 'ip', title: 'On a blocklist', mono: true },
   { facet: 'dst_port', field: 'port', title: 'Destination port', text: (p) => [p, service(p)].filter(Boolean).join(' · ') },
   { facet: 'user', field: 'user', title: 'User' },
   { facet: 'host', field: 'host', title: 'Host' },
@@ -41,12 +43,19 @@ interface Props {
 export function Facets({ summary, filters, onChange }: Props) {
   const toggle = (field: Field) => (value: string) => onChange({ [field]: filters[field] === value ? '' : value })
   return (
-    <div className="grid gap-5 text-xs max-xl:grid-cols-[repeat(auto-fill,minmax(12rem,1fr))]">
+    // `minmax(0,…)`: a long address has to be cut off, not push the numbers out of view.
+    <div className="grid grid-cols-[minmax(0,1fr)] gap-5 text-xs max-xl:grid-cols-[repeat(auto-fill,minmax(12rem,1fr))]">
       <FacetGroup title="Severity" rows={severityRows(summary)} selected={filters.min_severity} onToggle={toggle('min_severity')} />
       {FACETS.map(({ facet, field, title, text, mono }) => {
         const values = summary.facets[facet] ?? []
         if (values.length === 0) return null
-        const rows = values.map(({ value, events }) => ({ value, events, text: text?.(value) ?? value, mono }))
+        const rows = values.map(({ value, events, note }) => ({
+          value,
+          events,
+          text: text?.(value) ?? value,
+          mono,
+          note: note && listNames(note),
+        }))
         return <FacetGroup key={facet} title={title} rows={rows} selected={filters[field]} onToggle={toggle(field)} />
       })}
     </div>
@@ -56,6 +65,8 @@ export function Facets({ summary, filters, onChange }: Props) {
 interface Row {
   value: string
   text: string
+  /** Shown on hover, after the value. */
+  note?: string
   events: number
   severity?: Severity
   mono?: boolean
@@ -92,13 +103,13 @@ function FacetGroup(props: { title: string; rows: Row[]; selected: string; onTog
               <button
                 type="button"
                 aria-pressed={selected}
-                title={row.text}
+                title={row.note ? `${row.text}: ${row.note}` : row.text}
                 className="flex h-7 w-full items-center gap-2 rounded-md px-2 text-left hover:bg-sidebar-accent aria-pressed:bg-sidebar-accent aria-pressed:font-medium"
                 onClick={() => props.onToggle(row.value)}
               >
                 {row.severity && <SeverityMark severity={row.severity} />}
                 <span className={`min-w-0 flex-1 truncate ${row.mono ? 'font-mono' : ''}`}>{row.text}</span>
-                {selected ? <XIcon aria-hidden className="size-3.5" /> : <span className="text-muted-foreground">{compact(row.events)}</span>}
+                {selected ? <XIcon aria-hidden className="size-3.5 shrink-0" /> : <span className="text-muted-foreground">{compact(row.events)}</span>}
               </button>
             </li>
           )

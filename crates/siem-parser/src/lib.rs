@@ -13,9 +13,10 @@
 //!
 //! Layers, outermost first:
 //! * [`syslog`]: the envelope (priority, time, host, process)
-//! * [`cef`] / [`netfilter`]: the message body
+//! * [`cef`] / [`netfilter`]: the message body; [`agent`]: our own agents' fields
 //! * [`normalize`]: picks the right body parser and maps it to the schema
 
+pub mod agent;
 pub mod cef;
 pub mod netfilter;
 pub mod normalize;

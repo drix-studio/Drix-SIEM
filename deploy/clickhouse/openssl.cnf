@@ -1,0 +1,17 @@
+# Read by the OpenSSL that is built into ClickHouse (server and client), through
+# OPENSSL_CONF in docker-compose.yml. ClickHouse's own <openSSL> settings cannot
+# name post-quantum groups, so the policy lives here:
+#
+# TLS 1.3 only, and only X25519MLKEM768: the hybrid of classical X25519 and
+# post-quantum ML-KEM-768. Every client of ClickHouse is our own and supports it.
+openssl_conf = openssl_init
+
+[openssl_init]
+ssl_conf = ssl_module
+
+[ssl_module]
+system_default = tls_policy
+
+[tls_policy]
+MinProtocol = TLSv1.3
+Groups = X25519MLKEM768

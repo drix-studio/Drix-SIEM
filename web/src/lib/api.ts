@@ -28,6 +28,12 @@ export interface LogEvent {
   parse_status: 'parsed' | 'partial' | 'unparsed'
   tags: string[]
   attributes: Record<string, string>
+  /** Two-letter country codes; '' for private and unknown addresses. */
+  src_country: string
+  dst_country: string
+  /** Blocklists the address is on, comma-separated; '' for none. */
+  src_lists: string
+  dst_lists: string
 }
 
 export interface SearchResult {
@@ -41,12 +47,16 @@ export interface Figures {
   high: number
   hosts: number
   unrecognised: number
+  /** With an address on a blocklist; the same events as the filter intel=listed. */
+  listed: number
 }
 
 export interface FacetValue {
   value: string
   events: number
   last_seen: number
+  /** For a blocklisted address: the lists it is on. */
+  note?: string
 }
 
 export interface Summary {
@@ -81,6 +91,76 @@ export interface SessionInfo {
 
 export interface User {
   username: string
+}
+
+export const ALERT_STATUSES = ['new', 'investigating', 'resolved', 'false_positive'] as const
+export type AlertStatus = (typeof ALERT_STATUSES)[number]
+
+export interface Alert {
+  alert_id: string
+  rule_id: string
+  rule_name: string
+  severity: Severity
+  summary: string
+  /** What it means and what to do, from the rule. */
+  description: string
+  /** What it is about, for example { src_ip: '203.0.113.7' }. */
+  entity: Record<string, string>
+  first_seen: string
+  last_seen: string
+  hits: number
+  event_ids: string[]
+  mitre: string[]
+  status: AlertStatus
+  status_by: string | null
+  status_at: string | null
+}
+
+export interface AlertList {
+  alerts: Alert[]
+  counts: Record<AlertStatus, number>
+}
+
+export interface AlertActivity {
+  at: string
+  username: string
+  status: AlertStatus | null
+  note: string
+}
+
+export interface AlertDetail {
+  alert: Alert
+  activity: AlertActivity[]
+}
+
+export interface Device {
+  host: string
+  source_type: string
+  address: string
+  transport: string
+  first_seen: string
+  last_seen: string
+  status: 'active' | 'quiet'
+  agent: boolean
+  events_24h: number
+  /** Events in each of the last 24 hours, oldest first. */
+  hourly: number[]
+}
+
+export interface IntelSource {
+  /** A blocklist, or "geo" for the country data. */
+  name: string
+  category: string
+  networks: number
+  /** UTC, "2026-12-15 11:54:11". */
+  loaded_at: string
+}
+
+export interface AgentInfo {
+  /** Names and addresses in the collector's certificate. */
+  servers: string[]
+  port: number
+  systems: ('linux' | 'windows')[]
 }
 
 export const errorText = (error: unknown) => (error instanceof Error ? error.message : String(error))
@@ -135,4 +215,14 @@ export const api = {
   sessions: (_query: URLSearchParams, signal: AbortSignal) => request<SessionInfo[]>('/account/sessions', { signal }),
   endOtherSessions: () => request<{ ended: number }>('/account/sessions/end-others', post({})),
   changePassword: (current: string, next: string) => request<void>('/account/password', post({ current, new: next })),
+  alerts: (params: URLSearchParams, signal?: AbortSignal) => request<AlertList>(`/alerts?${params}`, { signal }),
+  alert: (id: string, signal?: AbortSignal) => request<AlertDetail>(`/alerts/${encodeURIComponent(id)}`, { signal }),
+  changeAlert: (id: string, change: { status?: AlertStatus; note?: string }) =>
+    request<AlertDetail>(`/alerts/${encodeURIComponent(id)}`, post(change)),
+  devices: (_query: URLSearchParams, signal: AbortSignal) => request<Device[]>('/devices', { signal }),
+  intel: (_query: URLSearchParams, signal: AbortSignal) => request<IntelSource[]>('/intel', { signal }),
+  agentInfo: (_query: URLSearchParams, signal: AbortSignal) => request<AgentInfo>('/agent', { signal }),
+  /** A plain link: the browser downloads the file itself. */
+  installerUrl: (system: 'linux' | 'windows', server: string) =>
+    `/api/agent/installer?${new URLSearchParams({ system, server })}`,
 }

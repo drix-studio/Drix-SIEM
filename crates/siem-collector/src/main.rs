@@ -69,7 +69,9 @@ fn parse_stdin(default_zone: chrono_tz::Tz) -> anyhow::Result<()> {
         let ctx = ParseContext {
             received_at: Utc::now(),
             sender_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
-            transport: Transport::Tcp,
+            // Local debugging of operator-supplied input: show the richest interpretation,
+            // as the collector would on the TLS agent port.
+            transport: Transport::Tls,
             default_zone,
         };
         serde_json::to_writer_pretty(&mut out, &siem_parser::parse(&line, &ctx))?;
