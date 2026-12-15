@@ -108,6 +108,9 @@ window = "10m"
 # alert by claiming an old timestamp.
 match_on = "ingested_at"
 where = "has(tags, 'agent_format_on_plain_syslog')"
-group_by = ["host"]
-summary = "Someone sent forged agent events claiming to be {host}, over plain syslog"
+# No group_by: the claimed host is attacker-controlled, so grouping on it would let
+# one attacker raise an unlimited number of alerts by varying the fake name. This stays
+# a single running alert that counts every attempt; the hosts are in its events.
+values = { hosts = "uniqExact(host)" }
+summary = "Forged agent events arrived over plain syslog: {hits} lines claiming {hosts} host(s)"
 mitre = ["T1565.001", "T1562.006"]
