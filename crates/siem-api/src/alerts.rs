@@ -15,6 +15,7 @@ use uuid::Uuid;
 use crate::app::AppState;
 use crate::auth::CurrentUser;
 use crate::error::ApiError;
+use crate::perm::Permission;
 use crate::store::AlertActivity;
 
 /// The four states of an alert, in the order work goes.
@@ -99,6 +100,7 @@ pub async fn list(
     user: CurrentUser,
     params: Result<Query<ListParams>, QueryRejection>,
 ) -> Result<Json<AlertList>, ApiError> {
+    user.require(Permission::ViewAlerts)?;
     let Query(params) = params.map_err(|e| ApiError::BadRequest(e.body_text()))?;
     let wanted = params.status.as_deref().unwrap_or("open");
     let matches = |status: &str| match wanted {
@@ -136,7 +138,9 @@ pub async fn detail(
     user: CurrentUser,
     Path(id): Path<Uuid>,
 ) -> Result<Json<AlertDetail>, ApiError> {
+    user.require(Permission::ViewAlerts)?;
     let detail = json!({ "alert": id });
+
     state.store.audit(&user.username, &user.ip.to_string(), "alert.view", "success", detail).await?;
     Ok(Json(load(&state, id).await?))
 }
@@ -148,6 +152,7 @@ pub async fn change(
     Path(id): Path<Uuid>,
     Json(change): Json<Change>,
 ) -> Result<Json<AlertDetail>, ApiError> {
+    user.require(Permission::HandleAlerts)?;
     let note = change.note.trim();
     if let Some(status) = &change.status
         && !STATUSES.contains(&status.as_str())

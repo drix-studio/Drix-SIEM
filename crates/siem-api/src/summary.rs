@@ -16,6 +16,7 @@ use siem_schema::Severity;
 use crate::app::AppState;
 use crate::auth::CurrentUser;
 use crate::error::ApiError;
+use crate::perm::Permission;
 use crate::search::{SearchParams, Where, country, filters, intel};
 
 /// Enough for a detailed chart, few enough that each step stays visible.
@@ -74,6 +75,7 @@ pub async fn summary(
     user: CurrentUser,
     params: Result<Query<SearchParams>, QueryRejection>,
 ) -> Result<Json<Summary>, ApiError> {
+    user.require(Permission::ViewEvents)?;
     let Query(params) = params.map_err(|e| ApiError::BadRequest(e.body_text()))?;
     if params.limit.is_some() || params.cursor.is_some() {
         return Err(ApiError::BadRequest("a summary has no pages".to_owned()));

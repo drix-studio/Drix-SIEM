@@ -3,6 +3,7 @@ import { AppShell } from '@/components/app-shell'
 import { ErrorState } from '@/components/states'
 import { LoginPage } from '@/features/auth/login-page'
 import { ApiError, api, errorText, type User } from '@/lib/api'
+import { CurrentUserProvider } from '@/lib/auth'
 import { SessionEnded } from '@/lib/use-request'
 
 type Session = { state: 'loading' } | { state: 'error'; message: string } | { state: 'ready'; user: User | null }
@@ -35,7 +36,9 @@ export function App() {
   if (!session.user) return <LoginPage onLogin={onLogin} />
   return (
     <SessionEnded value={onLogout}>
-      <AppShell user={session.user} onLogout={onLogout} />
+      <CurrentUserProvider value={session.user}>
+        <AppShell user={session.user} onLogout={onLogout} />
+      </CurrentUserProvider>
     </SessionEnded>
   )
 }

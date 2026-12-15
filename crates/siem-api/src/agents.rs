@@ -25,6 +25,7 @@ use tokio::sync::OnceCell;
 use crate::app::AppState;
 use crate::auth::CurrentUser;
 use crate::error::ApiError;
+use crate::perm::Permission;
 
 const LINUX: &str = include_str!("installers/linux.sh");
 const WINDOWS: &str = include_str!("installers/windows.ps1");
@@ -73,7 +74,8 @@ pub struct Request {
     server: String,
 }
 
-pub async fn info(State(state): State<Arc<AppState>>, _user: CurrentUser) -> Result<Json<Info>, ApiError> {
+pub async fn info(State(state): State<Arc<AppState>>, user: CurrentUser) -> Result<Json<Info>, ApiError> {
+    user.require(Permission::ManageDevices)?;
     let config = state.agents.as_ref().ok_or(ApiError::NotFound)?;
     let mut systems = Vec::new();
     if config.dir.join("linux-x86_64/siem-agent").exists()
@@ -92,6 +94,7 @@ pub async fn installer(
     user: CurrentUser,
     request: Result<Query<Request>, QueryRejection>,
 ) -> Result<impl IntoResponse, ApiError> {
+    user.require(Permission::ManageDevices)?;
     let Query(request) = request.map_err(|e| ApiError::BadRequest(e.body_text()))?;
     let config = state.agents.as_ref().ok_or(ApiError::NotFound)?;
     // Only a name from the certificate: the agent could not verify any other, and

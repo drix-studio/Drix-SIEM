@@ -89,8 +89,41 @@ export interface SessionInfo {
   current: boolean
 }
 
+export const PERMISSIONS = [
+  'view_events',
+  'view_alerts',
+  'handle_alerts',
+  'view_devices',
+  'manage_devices',
+  'view_audit',
+  'manage_users',
+  'manage_settings',
+] as const
+export type Permission = (typeof PERMISSIONS)[number]
+
 export interface User {
   username: string
+  permissions: Permission[]
+}
+
+export interface AdminUser {
+  username: string
+  role: string
+  created_at: string
+  /** True for the signed-in account (cannot delete itself or change its own role). */
+  you: boolean
+}
+export interface AdminRole {
+  id: number
+  name: string
+  permissions: Permission[]
+  /** Built-in roles cannot be edited or deleted. */
+  builtin: boolean
+}
+export interface AdminOverview {
+  users: AdminUser[]
+  roles: AdminRole[]
+  permissions: { name: Permission; label: string }[]
 }
 
 export const ALERT_STATUSES = ['new', 'investigating', 'resolved', 'false_positive'] as const
@@ -225,4 +258,16 @@ export const api = {
   /** A plain link: the browser downloads the file itself. */
   installerUrl: (system: 'linux' | 'windows', server: string) =>
     `/api/agent/installer?${new URLSearchParams({ system, server })}`,
+  admin: (_query: URLSearchParams, signal: AbortSignal) => request<AdminOverview>('/admin', { signal }),
+  createUser: (username: string, password: string, role: string) =>
+    request<void>('/admin/users', post({ username, password, role })),
+  setUserRole: (username: string, role: string) =>
+    request<void>(`/admin/users/${encodeURIComponent(username)}`, { ...post({ role }), method: 'PATCH' }),
+  deleteUser: (username: string) =>
+    request<void>(`/admin/users/${encodeURIComponent(username)}`, { method: 'DELETE', headers: { 'x-siem-request': '1' } }),
+  createRole: (name: string, permissions: Permission[]) => request<void>('/admin/roles', post({ name, permissions })),
+  updateRole: (id: number, name: string, permissions: Permission[]) =>
+    request<void>(`/admin/roles/${id}`, { ...post({ name, permissions }), method: 'PATCH' }),
+  deleteRole: (id: number) =>
+    request<void>(`/admin/roles/${id}`, { method: 'DELETE', headers: { 'x-siem-request': '1' } }),
 }

@@ -9,6 +9,7 @@ import { api, type Device } from '@/lib/api'
 import { DEFAULT_FILTERS, toUrl } from '@/lib/filters'
 import { number } from '@/lib/format'
 import { navigate } from '@/lib/router'
+import { useCan } from '@/lib/auth'
 import { useRequest } from '@/lib/use-request'
 import { AddDevice } from './add-device'
 import { DEVICE_COLUMNS } from './device-columns'
@@ -18,6 +19,7 @@ export default function DevicesPage() {
   const refresh = () => setQuery(new URLSearchParams())
   const { data, error, loading } = useRequest(api.devices, query)
   const [adding, setAdding] = useState(false)
+  const canManage = useCan()('manage_devices')
   // Quiet devices first: they are the ones that need a look.
   const devices = useMemo(() => [...(data ?? [])].sort((a, b) => Number(b.status === 'quiet') - Number(a.status === 'quiet')), [data])
   const quiet = devices.filter((d) => d.status === 'quiet').length
@@ -25,9 +27,11 @@ export default function DevicesPage() {
     <>
       <PageHeader title="Devices">
         <div className="flex flex-wrap items-center gap-2">
-          <Button onClick={() => setAdding(true)}>
-            <PlusIcon aria-hidden /> Add a device
-          </Button>
+          {canManage && (
+            <Button onClick={() => setAdding(true)}>
+              <PlusIcon aria-hidden /> Add a device
+            </Button>
+          )}
           <Button variant="outline" size="icon" aria-label="Refresh" disabled={loading} onClick={refresh}>
             <RotateCwIcon aria-hidden className={loading ? 'animate-spin' : ''} />
           </Button>
@@ -49,9 +53,11 @@ export default function DevicesPage() {
               icon={MonitorSmartphoneIcon}
               title="No devices yet"
               action={
-                <Button variant="outline" onClick={() => setAdding(true)}>
-                  Add a device
-                </Button>
+                canManage ? (
+                  <Button variant="outline" onClick={() => setAdding(true)}>
+                    Add a device
+                  </Button>
+                ) : undefined
               }
             >
               Devices appear here as soon as they send their first log line.

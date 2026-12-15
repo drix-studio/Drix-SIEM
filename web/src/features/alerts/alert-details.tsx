@@ -10,6 +10,7 @@ import { ToggleGroup, ToggleGroupItem } from '@/components/ui/toggle-group'
 import { ALERT_STATUSES, type AlertDetail, type AlertStatus, api, errorText } from '@/lib/api'
 import { full, number } from '@/lib/format'
 import { link } from '@/lib/router'
+import { useCan } from '@/lib/auth'
 import { useRequest } from '@/lib/use-request'
 import { alertEventsUrl, entityName, STATUS_NAMES, utcTime } from './describe'
 
@@ -77,6 +78,7 @@ function Content({
   onSave: (change: { status?: AlertStatus; note?: string }) => Promise<boolean>
 }) {
   const { alert, activity } = detail
+  const canHandle = useCan()('handle_alerts')
   const [note, setNote] = useState('')
   const [saving, setSaving] = useState(false)
   const submit = async (event: FormEvent) => {
@@ -125,21 +127,27 @@ function Content({
         <SheetTitle className="break-words">{alert.rule_name}</SheetTitle>
         <SheetDescription className="break-words">{alert.summary}</SheetDescription>
         <div className="mt-3 flex flex-wrap items-center gap-2">
-          <ToggleGroup
-            type="single"
-            variant="outline"
-            size="sm"
-            aria-label="Status"
-            className="max-w-full flex-wrap"
-            value={alert.status}
-            onValueChange={(value) => value && value !== alert.status && onSave({ status: value as AlertStatus })}
-          >
-            {ALERT_STATUSES.map((status) => (
-              <ToggleGroupItem key={status} value={status} className="px-2.5">
-                {STATUS_NAMES[status]}
-              </ToggleGroupItem>
-            ))}
-          </ToggleGroup>
+          {canHandle ? (
+            <ToggleGroup
+              type="single"
+              variant="outline"
+              size="sm"
+              aria-label="Status"
+              className="max-w-full flex-wrap"
+              value={alert.status}
+              onValueChange={(value) => value && value !== alert.status && onSave({ status: value as AlertStatus })}
+            >
+              {ALERT_STATUSES.map((status) => (
+                <ToggleGroupItem key={status} value={status} className="px-2.5">
+                  {STATUS_NAMES[status]}
+                </ToggleGroupItem>
+              ))}
+            </ToggleGroup>
+          ) : (
+            <span className="text-xs text-muted-foreground">
+              Status: <span className="font-medium text-foreground">{STATUS_NAMES[alert.status]}</span>
+            </span>
+          )}
         </div>
       </SheetHeader>
       <div className="min-h-0 flex-1 divide-y overflow-y-auto text-xs">
@@ -182,6 +190,7 @@ function Content({
               </li>
             ))}
           </ol>
+          {canHandle && (
           <form onSubmit={submit} className="grid gap-2">
             <label htmlFor="alert-note" className="sr-only">
               Note
@@ -200,6 +209,7 @@ function Content({
               </Button>
             </div>
           </form>
+          )}
         </section>
       </div>
     </>

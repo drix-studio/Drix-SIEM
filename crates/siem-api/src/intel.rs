@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 use crate::app::AppState;
 use crate::auth::CurrentUser;
 use crate::error::ApiError;
+use crate::perm::Permission;
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Source {
@@ -23,8 +24,9 @@ pub struct Source {
 
 pub async fn status(
     State(state): State<Arc<AppState>>,
-    _user: CurrentUser,
+    user: CurrentUser,
 ) -> Result<Json<Vec<Source>>, ApiError> {
+    user.require(Permission::ViewDevices)?;
     // Only the newest copy of each list counts; older ones wait for their TTL.
     let sql = "SELECT list AS name, any(category) AS category, count() AS networks,
                       toString(loaded_at) AS loaded

@@ -37,6 +37,9 @@ enum Command {
     /// Manage accounts. There is no default account: create the first one here.
     #[command(subcommand)]
     User(UserCommand),
+    /// List the roles and their permissions.
+    #[command(subcommand)]
+    Role(RoleCommand),
     /// Print the newest audit log entries.
     Audit {
         #[arg(long, default_value_t = 50)]
@@ -54,13 +57,30 @@ enum Command {
 }
 
 #[derive(Subcommand)]
+enum RoleCommand {
+    List,
+}
+
+#[derive(Subcommand)]
 enum UserCommand {
     /// Create an account. Asks for the password, or reads it from stdin.
     Add {
         username: String,
+        /// The role to give it (see `siem-api role list`). Default: Administrator.
+        #[arg(long, default_value = siem_api::perm::ADMINISTRATOR)]
+        role: String,
+    },
+    /// Change an account's role.
+    Role {
+        username: String,
+        role: String,
     },
     /// Set a new password and log the user out everywhere.
     Passwd {
+        username: String,
+    },
+    /// Delete an account and end its sessions.
+    Del {
         username: String,
     },
     List,
@@ -82,6 +102,13 @@ async fn main() -> anyhow::Result<()> {
     match cli.command {
         Command::Run => run(config, store).await,
         Command::User(command) => manage_users(command, &store).await,
+        Command::Role(RoleCommand::List) => {
+            for role in store.roles().await? {
+                let perms: Vec<&str> = role.permissions.iter().map(|p| p.as_str()).collect();
+                println!("{:<16} {}", role.name, perms.join(", "));
+            }
+            Ok(())
+        }
         Command::Audit { limit } => {
             for e in store.audit_entries(AuditFilter::newest(limit)).await? {
                 // {:?} escapes control characters, so a hostile search text cannot
@@ -143,14 +170,31 @@ async fn manage_users(command: UserCommand, store: &Store) -> anyhow::Result<()>
         store.audit("(command line)", "", action, "success", json!({ "username": username })).await
     };
     match command {
-        UserCommand::Add { username } => {
+        UserCommand::Add { username, role } => {
             validate_username(&username)?;
             if store.find_user(&username).await?.is_some() {
                 bail!("user {username} already exists");
             }
-            store.add_user(&username, &hash_password(&read_password()?)?).await?;
+            if !store.roles().await?.iter().any(|r| r.name.eq_ignore_ascii_case(&role)) {
+                bail!("unknown role {role:?}; see: siem-api role list");
+            }
+            store.add_user(&username, &hash_password(&read_password()?)?, &role).await?;
             audit("user.add", &username).await?;
-            println!("created user {username}");
+            println!("created user {username} ({role})");
+        }
+        UserCommand::Del { username } => {
+            if !store.delete_user(&username).await? {
+                bail!("no such user: {username}");
+            }
+            audit("user.delete", &username).await?;
+            println!("deleted user {username}");
+        }
+        UserCommand::Role { username, role } => {
+            if !store.set_user_role(&username, &role).await? {
+                bail!("no such user or role");
+            }
+            audit("user.role", &username).await?;
+            println!("{username} is now {role}");
         }
         UserCommand::Passwd { username } => {
             if !store.set_password(&username, &hash_password(&read_password()?)?, None).await? {
@@ -160,8 +204,8 @@ async fn manage_users(command: UserCommand, store: &Store) -> anyhow::Result<()>
             println!("password changed; existing sessions ended");
         }
         UserCommand::List => {
-            for name in store.usernames().await? {
-                println!("{name}");
+            for u in store.users().await? {
+                println!("{:<20} {}", u.username, u.role);
             }
         }
     }

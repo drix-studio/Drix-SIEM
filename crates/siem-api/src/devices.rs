@@ -13,6 +13,7 @@ use serde_json::json;
 use crate::app::AppState;
 use crate::auth::CurrentUser;
 use crate::error::ApiError;
+use crate::perm::Permission;
 
 /// Agents report every 15 minutes, even when nothing happens. Matches siem-detect.
 const AGENT_QUIET: TimeDelta = TimeDelta::minutes(45);
@@ -58,6 +59,7 @@ pub async fn list(
     State(state): State<Arc<AppState>>,
     user: CurrentUser,
 ) -> Result<Json<Vec<Device>>, ApiError> {
+    user.require(Permission::ViewDevices)?;
     state.store.audit(&user.username, &user.ip.to_string(), "devices.view", "success", json!({})).await?;
     let sql = "SELECT host,
             argMax(source_type, last_seen) AS source_type,

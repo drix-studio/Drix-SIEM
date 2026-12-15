@@ -13,6 +13,7 @@ use serde_json::{Value, json};
 use crate::app::AppState;
 use crate::auth::CurrentUser;
 use crate::error::ApiError;
+use crate::perm::Permission;
 use crate::store::AuditFilter;
 
 const DEFAULT_LIMIT: u32 = 100;
@@ -51,6 +52,7 @@ pub async fn list(
     user: CurrentUser,
     params: Result<Query<AuditParams>, QueryRejection>,
 ) -> Result<Json<AuditPage>, ApiError> {
+    user.require(Permission::ViewAudit)?;
     let Query(params) = params.map_err(|e| ApiError::BadRequest(e.body_text()))?;
     let limit = params.limit.unwrap_or(DEFAULT_LIMIT);
     if !(1..=MAX_LIMIT).contains(&limit) {

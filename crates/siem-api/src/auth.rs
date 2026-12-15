@@ -186,6 +186,20 @@ pub struct CurrentUser {
     /// Identifies this session among the user's others.
     pub session: TokenHash,
     pub ip: IpAddr,
+    /// What this account may do, through its role. Loaded per request, so a role
+    /// change takes effect on the user's next request.
+    pub permissions: Vec<crate::perm::Permission>,
+}
+
+impl CurrentUser {
+    pub fn can(&self, permission: crate::perm::Permission) -> bool {
+        self.permissions.contains(&permission)
+    }
+
+    /// Ok only if the account has the permission; otherwise 403.
+    pub fn require(&self, permission: crate::perm::Permission) -> Result<(), ApiError> {
+        if self.can(permission) { Ok(()) } else { Err(ApiError::Forbidden) }
+    }
 }
 
 impl FromRequestParts<Arc<AppState>> for CurrentUser {
@@ -196,7 +210,8 @@ impl FromRequestParts<Arc<AppState>> for CurrentUser {
         let username =
             state.store.session_username(token, Utc::now()).await?.ok_or(ApiError::Unauthorized)?;
         let ClientIp(ip) = ClientIp::from_request_parts(parts, state).await?;
-        Ok(CurrentUser { username, session: token, ip })
+        let permissions = state.store.user_permissions(&username).await?;
+        Ok(CurrentUser { username, session: token, ip, permissions })
     }
 }
 
@@ -248,6 +263,9 @@ pub struct LoginRequest {
 #[derive(Serialize)]
 pub struct Me {
     username: String,
+    /// What this account may do, so the browser can hide what it cannot use. The API
+    /// enforces these regardless of what the browser shows.
+    permissions: Vec<crate::perm::Permission>,
 }
 
 pub async fn login(
@@ -284,7 +302,8 @@ pub async fn login(
     audit("success").await?;
     let token = new_token()?;
     state.store.create_session(token_hash(&token), user.id, Utc::now()).await.context("creating session")?;
-    Ok((cookie(&token, ""), Json(Me { username: user.username })))
+    let permissions = state.store.user_permissions(&user.username).await?;
+    Ok((cookie(&token, ""), Json(Me { username: user.username, permissions })))
 }
 
 pub async fn logout(
@@ -297,7 +316,7 @@ pub async fn logout(
 }
 
 pub async fn me(user: CurrentUser) -> Json<Me> {
-    Json(Me { username: user.username })
+    Json(Me { username: user.username, permissions: user.permissions })
 }
 
 #[cfg(test)]

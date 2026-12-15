@@ -18,6 +18,7 @@ use uuid::Uuid;
 use crate::app::AppState;
 use crate::auth::CurrentUser;
 use crate::error::ApiError;
+use crate::perm::Permission;
 
 /// The country of an address column, or '' (private, unknown, or no address).
 /// Looked up in ClickHouse's `siem.geo` dictionary, so it also works for old events.
@@ -166,6 +167,7 @@ pub async fn search(
     user: CurrentUser,
     params: Result<Query<SearchParams>, QueryRejection>,
 ) -> Result<Json<SearchResult>, ApiError> {
+    user.require(Permission::ViewEvents)?;
     let Query(params) = params.map_err(|e| ApiError::BadRequest(e.body_text()))?;
     let query = build(&params)?;
     // Audited before running: who looked for what matters even if it fails.

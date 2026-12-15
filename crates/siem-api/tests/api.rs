@@ -115,7 +115,7 @@ async fn build(
     };
     let clickhouse = ClickHouse::new(&config, Duration::from_secs(5)).unwrap();
     let store = Store::in_memory().unwrap();
-    store.add_user("ana", &hash_password(PASSWORD).unwrap()).await.unwrap();
+    store.add_user("ana", &hash_password(PASSWORD).unwrap(), siem_api::perm::ADMINISTRATOR).await.unwrap();
     let app = router(AppState::new(store.clone(), clickhouse, trusted_proxies, agents).unwrap(), dir.path())
         .layer(MockConnectInfo(SocketAddr::from(([10, 0, 0, 7], 1234))));
     Api { app, store, queries, _dir: dir }
@@ -137,6 +137,23 @@ impl Api {
     }
     async fn login(&self, username: &str, password: &str) -> Response<Body> {
         self.post("/api/auth/login", "", json!({ "username": username, "password": password })).await
+    }
+    async fn session_as(&self, username: &str, password: &str) -> String {
+        let response = self.login(username, password).await;
+        assert_eq!(response.status(), StatusCode::OK, "login {username}");
+        let cookie = response.headers()[header::SET_COOKIE].to_str().unwrap().to_owned();
+        cookie.split(';').next().unwrap().to_owned()
+    }
+    async fn patch(&self, path: &str, cookie: &str, body: Value) -> Response<Body> {
+        let request = Request::patch(path)
+            .header(header::CONTENT_TYPE, "application/json")
+            .header(header::COOKIE, cookie)
+            .header("x-siem-request", "1");
+        self.send(request.body(Body::from(body.to_string())).unwrap()).await
+    }
+    async fn delete(&self, path: &str, cookie: &str) -> Response<Body> {
+        let request = Request::delete(path).header(header::COOKIE, cookie).header("x-siem-request", "1");
+        self.send(request.body(Body::empty()).unwrap()).await
     }
     /// Logs in and returns the cookie to send.
     async fn session(&self) -> String {
@@ -176,7 +193,9 @@ async fn everything_needs_a_session() {
 async fn login_use_and_logout() {
     let api = api().await;
     let cookie = api.session().await;
-    assert_eq!(body(api.get("/api/auth/me", &cookie).await).await, json!({ "username": "ana" }));
+    let me = body(api.get("/api/auth/me", &cookie).await).await;
+    assert_eq!(me["username"], "ana");
+    assert_eq!(me["permissions"].as_array().unwrap().len(), 8, "admin has every permission");
 
     let logout = || Request::post("/api/auth/logout").header(header::COOKIE, &cookie);
     let response = api.send(logout().body(Body::empty()).unwrap()).await;
@@ -547,4 +566,91 @@ async fn installers_contain_the_agent_the_ca_and_a_certified_address() {
 
     let log = api.store.audit_entries(AuditFilter::newest(5)).await.unwrap();
     assert_eq!(log.iter().filter(|e| e.action == "agent.download").count(), 2);
+}
+
+#[tokio::test]
+async fn permissions_gate_endpoints_and_management() {
+    use siem_api::perm::Permission;
+    let api = api().await;
+    // ana is admin; make a read-only viewer and an analyst.
+    api.store.create_role("ReadOnly", &[Permission::ViewEvents]).await.unwrap();
+    api.store.add_user("view", &hash_password("correct horse 2").unwrap(), "ReadOnly").await.unwrap();
+    api.store
+        .add_user("ally", &hash_password("correct horse 3").unwrap(), siem_api::perm::ANALYST)
+        .await
+        .unwrap();
+    let admin = api.session().await;
+    let viewer = api.session_as("view", "correct horse 2").await;
+    let analyst = api.session_as("ally", "correct horse 3").await;
+
+    // Viewer may read events, but not alerts, audit, devices or admin.
+    assert_eq!(api.get(&format!("/api/events?{RANGE}"), &viewer).await.status(), StatusCode::OK);
+    for (path, forbidden) in
+        [("/api/alerts", true), ("/api/audit", true), ("/api/devices", true), ("/api/admin", true)]
+    {
+        let want = if forbidden { StatusCode::FORBIDDEN } else { StatusCode::OK };
+        assert_eq!(api.get(path, &viewer).await.status(), want, "viewer {path}");
+    }
+    // The viewer's own /me lists only the one permission.
+    assert_eq!(body(api.get("/api/auth/me", &viewer).await).await["permissions"], json!(["view_events"]));
+
+    // Analyst may view and handle alerts, but not manage users or devices.
+    assert_eq!(api.get("/api/alerts", &analyst).await.status(), StatusCode::OK);
+    assert_eq!(api.get("/api/admin", &analyst).await.status(), StatusCode::FORBIDDEN);
+    assert_eq!(api.get("/api/agent", &analyst).await.status(), StatusCode::FORBIDDEN);
+
+    // Admin manages accounts. Self-lockout guards hold.
+    assert_eq!(
+        api.post(
+            "/api/admin/users",
+            &admin,
+            json!({ "username": "nnew", "password": "correct horse 4", "role": "Viewer" })
+        )
+        .await
+        .status(),
+        StatusCode::CREATED
+    );
+    assert_eq!(
+        api.patch(&format!("/api/admin/users/{}", "view"), &admin, json!({ "role": "Analyst" }))
+            .await
+            .status(),
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        api.patch("/api/admin/users/ana", &admin, json!({ "role": "Viewer" })).await.status(),
+        StatusCode::BAD_REQUEST,
+        "no changing your own role"
+    );
+    assert_eq!(
+        api.delete("/api/admin/users/ana", &admin).await.status(),
+        StatusCode::BAD_REQUEST,
+        "no deleting yourself"
+    );
+    assert_eq!(api.delete("/api/admin/users/nnew", &admin).await.status(), StatusCode::NO_CONTENT);
+
+    // A non-admin cannot reach management at all.
+    assert_eq!(
+        api.post(
+            "/api/admin/users",
+            &analyst,
+            json!({ "username": "x", "password": "correct horse 9", "role": "Viewer" })
+        )
+        .await
+        .status(),
+        StatusCode::FORBIDDEN
+    );
+
+    // Built-in roles are protected; custom ones can be edited and deleted when unused.
+    let admin_role_id =
+        api.store.roles().await.unwrap().into_iter().find(|r| r.name == "Administrator").unwrap().id;
+    assert_eq!(
+        api.delete(&format!("/api/admin/roles/{admin_role_id}"), &admin).await.status(),
+        StatusCode::BAD_REQUEST
+    );
+    let ro_id = api.store.roles().await.unwrap().into_iter().find(|r| r.name == "ReadOnly").unwrap().id;
+    // ReadOnly is still assigned (to nobody now — view moved to Analyst, nnew deleted), so deletable.
+    assert_eq!(
+        api.delete(&format!("/api/admin/roles/{ro_id}"), &admin).await.status(),
+        StatusCode::NO_CONTENT
+    );
 }

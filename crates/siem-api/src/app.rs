@@ -29,6 +29,7 @@ use crate::intel;
 use crate::search;
 use crate::store::Store;
 use crate::summary;
+use crate::users;
 
 pub struct AppState {
     pub store: Store,
@@ -76,6 +77,11 @@ pub fn router(state: Arc<AppState>, web_dir: &Path) -> Router {
         .route("/intel", get(intel::status))
         .route("/agent", get(agents::info))
         .route("/agent/installer", get(agents::installer))
+        .route("/admin", get(users::overview))
+        .route("/admin/users", post(users::create_user))
+        .route("/admin/users/{username}", axum::routing::patch(users::set_role).delete(users::delete_user))
+        .route("/admin/roles", post(users::create_role))
+        .route("/admin/roles/{id}", axum::routing::patch(users::update_role).delete(users::delete_role))
         .route("/events", get(search::search))
         .route("/events/summary", get(summary::summary))
         .fallback(async || ApiError::NotFound)

@@ -6,14 +6,17 @@ import { EmptyState, ErrorState, RowsSkeleton } from '@/components/states'
 import { type Alert, api, SEVERITIES } from '@/lib/api'
 import { ago, full } from '@/lib/format'
 import { link } from '@/lib/router'
+import { useCan } from '@/lib/auth'
 import { useRequest } from '@/lib/use-request'
 
 const SHOWN = 6
 
 /** The alerts nobody has closed yet, most severe first. */
 export function OpenAlerts() {
-  const [query] = useState(() => new URLSearchParams({ status: 'open' }))
+  const canView = useCan()('view_alerts')
+  const [query] = useState(() => (canView ? new URLSearchParams({ status: 'open' }) : null))
   const { data, error } = useRequest(api.alerts, query)
+  if (!canView) return null
   const alerts = [...(data?.alerts ?? [])].sort(bySeverityThenTime)
   const more = alerts.length - SHOWN
   return (

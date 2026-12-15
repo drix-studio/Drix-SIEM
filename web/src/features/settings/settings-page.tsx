@@ -4,11 +4,13 @@ import { PageHeader } from '@/components/page-header'
 import { Panel } from '@/components/panel'
 import { ToggleGroup, ToggleGroupItem } from '@/components/ui/toggle-group'
 import { setTheme, THEMES, type Theme, useTheme } from '@/lib/theme'
+import { useCan } from '@/lib/auth'
 import { IntelSources } from './intel-sources'
 import { PasswordForm } from './password-form'
 import { Sessions } from './sessions'
 
 export default function SettingsPage() {
+  const canDevices = useCan()('view_devices')
   return (
     <>
       <PageHeader title="Settings" />
@@ -26,12 +28,14 @@ export default function SettingsPage() {
         <Section title="Sessions" text="Where you are logged in. A session ends after an hour without use, or after 12 hours.">
           <Sessions />
         </Section>
-        <Section
-          title="Threat intelligence"
-          text="Public data that tells where addresses are and which are known to be bad. Updated automatically; shown on events and used by the detection rules."
-        >
-          <IntelSources />
-        </Section>
+        {canDevices && (
+          <Section
+            title="Threat intelligence"
+            text="Public data that tells where addresses are and which are known to be bad. Updated automatically; shown on events and used by the detection rules."
+          >
+            <IntelSources />
+          </Section>
+        )}
       </div>
     </>
   )

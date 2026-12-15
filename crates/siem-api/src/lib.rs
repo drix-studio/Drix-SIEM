@@ -17,6 +17,8 @@ pub mod config;
 pub mod devices;
 pub mod error;
 pub mod intel;
+pub mod perm;
 pub mod search;
 pub mod store;
 pub mod summary;
+pub mod users;

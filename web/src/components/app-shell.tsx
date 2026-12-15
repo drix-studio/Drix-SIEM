@@ -1,4 +1,4 @@
-import { ActivityIcon, BellIcon, ClipboardListIcon, LayoutDashboardIcon, MonitorSmartphoneIcon, SearchIcon, SettingsIcon } from 'lucide-react'
+import { ActivityIcon, BellIcon, ClipboardListIcon, LayoutDashboardIcon, MonitorSmartphoneIcon, SearchIcon, SettingsIcon, UsersIcon } from 'lucide-react'
 import { type CSSProperties, lazy, Suspense, useEffect, useState } from 'react'
 import { toast } from 'sonner'
 import { AppSidebar, type PageLink } from '@/components/app-sidebar'
@@ -11,23 +11,30 @@ import { Toaster } from '@/components/ui/sonner'
 import { TooltipProvider } from '@/components/ui/tooltip'
 import { ApiError, api, errorText, type User } from '@/lib/api'
 import { fromUrl, timeOnly, toUrl } from '@/lib/filters'
+import { useCan } from '@/lib/auth'
 import { usePath, useSearch } from '@/lib/router'
 
 // Loaded when first opened, so that logging in does not wait for the chart library.
+// `need` is the permission required to see the page; null means always visible.
 const PAGES = [
-  { path: '/', name: 'Overview', icon: LayoutDashboardIcon, timed: true, page: lazy(() => import('@/features/overview/overview-page')) },
-  { path: '/alerts', name: 'Alerts', icon: BellIcon, timed: false, page: lazy(() => import('@/features/alerts/alerts-page')) },
-  { path: '/events', name: 'Events', icon: ActivityIcon, timed: true, page: lazy(() => import('@/features/events/events-page')) },
-  { path: '/devices', name: 'Devices', icon: MonitorSmartphoneIcon, timed: false, page: lazy(() => import('@/features/devices/devices-page')) },
-  { path: '/audit', name: 'Audit log', icon: ClipboardListIcon, timed: false, page: lazy(() => import('@/features/audit/audit-page')) },
-  { path: '/settings', name: 'Settings', icon: SettingsIcon, timed: false, page: lazy(() => import('@/features/settings/settings-page')) },
+  { path: '/', name: 'Overview', icon: LayoutDashboardIcon, timed: true, need: 'view_events', page: lazy(() => import('@/features/overview/overview-page')) },
+  { path: '/alerts', name: 'Alerts', icon: BellIcon, timed: false, need: 'view_alerts', page: lazy(() => import('@/features/alerts/alerts-page')) },
+  { path: '/events', name: 'Events', icon: ActivityIcon, timed: true, need: 'view_events', page: lazy(() => import('@/features/events/events-page')) },
+  { path: '/devices', name: 'Devices', icon: MonitorSmartphoneIcon, timed: false, need: 'view_devices', page: lazy(() => import('@/features/devices/devices-page')) },
+  { path: '/audit', name: 'Audit log', icon: ClipboardListIcon, timed: false, need: 'view_audit', page: lazy(() => import('@/features/audit/audit-page')) },
+  { path: '/users', name: 'Users', icon: UsersIcon, timed: false, need: 'manage_users', page: lazy(() => import('@/features/users/users-page')) },
+  { path: '/settings', name: 'Settings', icon: SettingsIcon, timed: false, need: null, page: lazy(() => import('@/features/settings/settings-page')) },
 ] as const
 
 export function AppShell({ user, onLogout }: { user: User; onLogout: () => void }) {
   const path = usePath()
   const period = toUrl(timeOnly(fromUrl(useSearch())))
-  const current = PAGES.find((p) => p.path === path) ?? PAGES[0]
-  const links: PageLink[] = PAGES.map(({ path, name, icon, timed }) => ({ path, name, icon, url: timed ? path + period : path }))
+  const can = useCan()
+  const visible = PAGES.filter((p) => p.need === null || can(p.need))
+  // Settings has no permission, so `visible` always contains at least it. A page the
+  // user may not see (e.g. a stale link) falls back to the first they can.
+  const current = visible.find((p) => p.path === path) ?? visible[0] ?? PAGES[6]
+  const links: PageLink[] = visible.map(({ path, name, icon, timed }) => ({ path, name, icon, url: timed ? path + period : path }))
   const [searching, setSearching] = useState(false)
 
   useEffect(() => {
