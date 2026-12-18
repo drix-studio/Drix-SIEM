@@ -110,10 +110,13 @@ function Steps({ kind, info }: { kind: Kind; info: AgentInfo }) {
         <span className="flex flex-wrap items-center justify-between gap-2">
           {system === 'linux' ? 'Download the installer.' : 'Download the agent.'} It contains everything, including this SIEM’s
           certificate.
-          <Button asChild size="sm" variant="outline" disabled={!server}>
-            <a href={server ? api.installerUrl(system, server) : undefined} download={file}>
-              <DownloadIcon aria-hidden /> {file}
-            </a>
+          <Button
+            size="sm"
+            variant="outline"
+            disabled={!server}
+            onClick={() => downloadInstaller(system, server, file)}
+          >
+            <DownloadIcon aria-hidden /> {file}
           </Button>
         </span>
       </Step>
@@ -148,6 +151,25 @@ function Steps({ kind, info }: { kind: Kind; info: AgentInfo }) {
       </p>
     </Instructions>
   )
+}
+
+async function downloadInstaller(system: 'linux' | 'windows', server: string, file: string) {
+  try {
+    const response = await fetch(api.installerUrl(system, server), { credentials: 'include' })
+    if (!response.ok) {
+      const body: unknown = await response.json().catch(() => null)
+      const message = body && typeof body === 'object' && 'error' in body ? String(body.error) : `HTTP ${response.status}`
+      throw new Error(message)
+    }
+    const url = URL.createObjectURL(await response.blob())
+    const link = document.createElement('a')
+    link.href = url
+    link.download = file
+    link.click()
+    URL.revokeObjectURL(url)
+  } catch (error) {
+    toast.error('Could not download the installer', { description: error instanceof Error ? error.message : String(error) })
+  }
 }
 
 function ServerChoice(props: { servers: string[]; usable: string[]; value: string; onChange: (s: string) => void; port: number }) {
