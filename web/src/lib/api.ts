@@ -256,8 +256,8 @@ export const api = {
   intel: (_query: URLSearchParams, signal: AbortSignal) => request<IntelSource[]>('/intel', { signal }),
   agentInfo: (_query: URLSearchParams, signal: AbortSignal) => request<AgentInfo>('/agent', { signal }),
   /** A plain link: the browser downloads the file itself. */
-  installerUrl: (system: 'linux' | 'windows', server: string) =>
-    `/api/agent/installer?${new URLSearchParams({ system, server })}`,
+  installerUrl: (system: 'linux' | 'windows', server: string, name: string) =>
+    `/api/agent/installer?${new URLSearchParams({ system, server, name })}`,
   admin: (_query: URLSearchParams, signal: AbortSignal) => request<AdminOverview>('/admin', { signal }),
   createUser: (username: string, password: string, role: string) =>
     request<void>('/admin/users', post({ username, password, role })),
