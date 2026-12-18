@@ -36,6 +36,18 @@ if [ ! -s ca.key ]; then
         -addext "keyUsage=critical,keyCertSign,cRLSign"
 fi
 
+# A separate authority for agent sign-in. It signs one client certificate per agent;
+# the collector accepts only agents that present one. It is kept apart from the CA
+# above so that a leak of the API's signing key cannot forge a *server* certificate.
+if [ ! -s agent-ca.key ]; then
+    # PKCS#8 (BEGIN PRIVATE KEY), which the API's certificate library can read; the
+    # SEC1 form that `openssl ecparam` writes is not accepted there.
+    openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256 -out agent-ca.key
+    openssl req -x509 -new -key agent-ca.key -sha256 -days 3650 -out agent-ca.crt -subj "/CN=SIEM agent CA" \
+        -addext "basicConstraints=critical,CA:TRUE,pathlen:0" \
+        -addext "keyUsage=critical,keyCertSign,cRLSign"
+fi
+
 issue() { # issue <service> <name or IP> ...
     local service=$1 san="" name
     shift
@@ -59,6 +71,9 @@ issue proxy proxy localhost 127.0.0.1 "$@"
 issue api api localhost 127.0.0.1 "$@"
 
 chmod 644 ./*.crt ch_*_password clickhouse.key collector.key api.key proxy.key
+# The API container (uid 10001) signs agent certificates, so it must read this key.
+# The directory is 0700, so no other user on the host can.
+chmod 644 agent-ca.key
 chmod 600 ca.key
 
 echo "Wrote certificates and passwords to $(pwd)"

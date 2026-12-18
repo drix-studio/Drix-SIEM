@@ -112,6 +112,18 @@ pub fn client_config(ca_file: &Path, kx: KeyExchange) -> anyhow::Result<ClientCo
     Ok(client_builder(kx)?.with_root_certificates(load_roots(ca_file)?).with_no_client_auth())
 }
 
+/// A client that also presents its own certificate (agent sign-in / mutual TLS).
+pub fn client_config_with_cert(
+    ca_file: &Path,
+    cert_file: &Path,
+    key_file: &Path,
+    kx: KeyExchange,
+) -> anyhow::Result<ClientConfig> {
+    Ok(client_builder(kx)?
+        .with_root_certificates(load_roots(ca_file)?)
+        .with_client_auth_cert(load_certs(cert_file)?, load_key(key_file)?)?)
+}
+
 /// Whether the finished handshake of `connection` used the post-quantum group.
 pub fn is_post_quantum(connection: &CommonState) -> bool {
     connection.negotiated_key_exchange_group().is_some_and(|g| g.name() == POST_QUANTUM_GROUP)

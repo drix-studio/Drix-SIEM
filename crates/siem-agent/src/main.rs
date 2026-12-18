@@ -43,6 +43,11 @@ struct Cli {
     /// The CA that signed the collector's certificate.
     #[arg(long, required_unless_present = "print")]
     ca_file: Option<PathBuf>,
+    /// This device's sign-in certificate and key (agent sign-in). Both or neither.
+    #[arg(long, requires = "key_file")]
+    cert_file: Option<PathBuf>,
+    #[arg(long, requires = "cert_file")]
+    key_file: Option<PathBuf>,
     /// The name this computer gets in the SIEM. Default: its network name.
     #[arg(long)]
     host: Option<String>,
@@ -80,7 +85,8 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
     let work = async {
         match cli.ca_file {
             Some(ca_file) if !cli.print => {
-                Transport::new(cli.server, &ca_file, host)?.run(events).await;
+                let cert = cli.cert_file.as_deref().zip(cli.key_file.as_deref());
+                Transport::new(cli.server, &ca_file, cert, host)?.run(events).await;
             }
             _ => {
                 while let Some(event) = events.recv().await {

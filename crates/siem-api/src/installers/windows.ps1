@@ -54,7 +54,17 @@ $ca = @'
 '@
 [IO.File]::WriteAllText((Join-Path $DataDir 'ca.crt'), $ca)
 
-$arguments = "--server $Server --ca-file `"$DataDir\ca.crt`" --log-file `"$DataDir\agent.log`""
+# This device's sign-in certificate and key travel beside the script; move them into
+# the protected data folder.
+foreach ($f in 'drix-agent.crt', 'drix-agent.key') {
+    $src = Join-Path $PSScriptRoot $f
+    if (-not (Test-Path $src)) { throw "$f is missing. Unpack the whole zip file and run from there." }
+    Copy-Item $src (Join-Path $DataDir $f) -Force
+}
+
+$arguments = "--server $Server --ca-file `"$DataDir\ca.crt`"" +
+    " --cert-file `"$DataDir\drix-agent.crt`" --key-file `"$DataDir\drix-agent.key`"" +
+    " --log-file `"$DataDir\agent.log`""
 $action = New-ScheduledTaskAction -Execute $Exe -Argument $arguments
 $trigger = New-ScheduledTaskTrigger -AtStartup
 $principal = New-ScheduledTaskPrincipal -UserId 'SYSTEM' -LogonType ServiceAccount -RunLevel Highest

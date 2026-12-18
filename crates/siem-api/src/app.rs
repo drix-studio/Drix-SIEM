@@ -77,6 +77,8 @@ pub fn router(state: Arc<AppState>, web_dir: &Path) -> Router {
         .route("/intel", get(intel::status))
         .route("/agent", get(agents::info))
         .route("/agent/installer", get(agents::installer))
+        .route("/agent/certs", get(agents::certs))
+        .route("/agent/certs/{serial}/revoke", post(agents::revoke))
         .route("/admin", get(users::overview))
         .route("/admin/users", post(users::create_user))
         .route("/admin/users/{username}", axum::routing::patch(users::set_role).delete(users::delete_user))

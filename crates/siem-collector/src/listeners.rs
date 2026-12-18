@@ -38,6 +38,9 @@ pub struct RawLine {
     pub sender: IpAddr,
     pub transport: Transport,
     pub received_at: DateTime<Utc>,
+    /// For a signed-in agent, the name in its client certificate. The pipeline uses
+    /// it as the device's host, so a signed-in agent cannot claim another's name.
+    pub identity: Option<Arc<str>>,
 }
 
 /// What every listener needs.
@@ -50,6 +53,8 @@ pub struct Shared {
     pub shutdown: CancellationToken,
     /// Lets shutdown wait for open connections to finish what they have read.
     pub connections: TaskTracker,
+    /// File of revoked agent-certificate serials; a revoked agent is refused.
+    pub revocation_file: Option<Arc<std::path::PathBuf>>,
 }
 
 // --- UDP -----------------------------------------------------------------------
@@ -101,6 +106,7 @@ pub async fn run_udp(socket: UdpSocket, shared: Shared) {
             sender,
             transport: Transport::Udp,
             received_at: Utc::now(),
+            identity: None,
         };
         if shared.queue.try_send(line).is_err() {
             shared.metrics.dropped_queue_full.add(1);
@@ -144,7 +150,7 @@ pub async fn run_tcp(listener: TcpListener, tls: Option<TlsAcceptor>, shared: Sh
         shared.connections.spawn(async move {
             let _slot = slot;
             let result = match tls {
-                None => read_stream(stream, sender, Transport::Tcp, &conn).await,
+                None => read_stream(stream, sender, Transport::Tcp, None, &conn).await,
                 Some(acceptor) => {
                     // Without a time limit, idle half-open handshakes would use up
                     // every connection slot.
@@ -152,13 +158,22 @@ pub async fn run_tcp(listener: TcpListener, tls: Option<TlsAcceptor>, shared: Sh
                         Ok(Ok(stream)) => {
                             let session = stream.get_ref().1;
                             let tls = siem_tls::describe(session);
-                            if siem_tls::is_post_quantum(session) {
-                                tracing::debug!(%sender, tls, "TLS connection");
-                            } else {
+                            if !siem_tls::is_post_quantum(session) {
                                 conn.metrics.tls_without_post_quantum.add(1);
                                 tracing::info!(%sender, tls, "TLS connection without post-quantum key exchange");
                             }
-                            read_stream(stream, sender, Transport::Tls, &conn).await
+                            // Sign-in: the client certificate's name is the identity, and a
+                            // revoked certificate is refused.
+                            let identity = client_identity(session);
+                            if let Some((_, serial)) = &identity
+                                && is_revoked(serial, conn.revocation_file.as_deref().map(|p| p.as_path()))
+                            {
+                                tracing::warn!(%sender, serial, "refused a revoked agent certificate");
+                                Err(io::Error::new(io::ErrorKind::PermissionDenied, "certificate revoked"))
+                            } else {
+                                let name = identity.map(|(name, _)| Arc::<str>::from(name));
+                                read_stream(stream, sender, Transport::Tls, name, &conn).await
+                            }
                         }
                         Ok(Err(error)) => Err(error),
                         Err(_) => Err(io::Error::new(io::ErrorKind::TimedOut, "TLS handshake timed out")),
@@ -176,6 +191,7 @@ async fn read_stream(
     stream: impl AsyncRead + Unpin,
     sender: IpAddr,
     transport: Transport,
+    identity: Option<Arc<str>>,
     shared: &Shared,
 ) -> io::Result<()> {
     let mut frames = FramedRead::new(stream, SyslogFraming::new(shared.limits.max_message_bytes));
@@ -195,7 +211,7 @@ async fn read_stream(
         while let Err(wait) = shared.gate.take(sender) {
             sleep(wait).await;
         }
-        let line = RawLine { data, truncated, sender, transport, received_at };
+        let line = RawLine { data, truncated, sender, transport, received_at, identity: identity.clone() };
         if shared.queue.send(line).await.is_err() {
             return Ok(()); // shutting down
         }
@@ -214,4 +230,20 @@ pub fn tls_acceptor(config: &Tls) -> anyhow::Result<TlsAcceptor> {
     let server =
         siem_tls::server_config(&config.cert_file, &config.key_file, config.client_ca_file.as_deref(), kx)?;
     Ok(TlsAcceptor::from(Arc::new(server)))
+}
+
+/// The signed-in agent's name and certificate serial (hex), from its client
+/// certificate. None if the peer presented no certificate.
+fn client_identity(session: &tokio_rustls::rustls::ServerConnection) -> Option<(String, String)> {
+    let leaf = session.peer_certificates()?.first()?;
+    let (_, cert) = x509_parser::parse_x509_certificate(leaf).ok()?;
+    let name = cert.subject().iter_common_name().next()?.as_str().ok()?.to_owned();
+    let serial = cert.raw_serial().iter().map(|b| format!("{b:02x}")).collect();
+    Some((name, serial))
+}
+
+/// Whether the serial appears in the revocation file (one serial per line).
+fn is_revoked(serial: &str, file: Option<&std::path::Path>) -> bool {
+    let Some(path) = file else { return false };
+    std::fs::read_to_string(path).is_ok_and(|text| text.lines().any(|line| line.trim() == serial))
 }

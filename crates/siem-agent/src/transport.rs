@@ -28,10 +28,23 @@ pub struct Transport {
 impl Transport {
     /// `server` is `host:port`. Only certificates signed by the CA in `ca_file` are
     /// accepted, so nobody else can pose as the collector.
-    pub fn new(server: String, ca_file: &Path, host: String) -> anyhow::Result<Self> {
+    /// With `cert`, the agent presents a client certificate (sign-in). The collector
+    /// then requires it and uses its name as this device's identity.
+    pub fn new(
+        server: String,
+        ca_file: &Path,
+        cert: Option<(&Path, &Path)>,
+        host: String,
+    ) -> anyhow::Result<Self> {
         // TLS 1.3 with the post-quantum key exchange only: the collector is ours
         // and supports it, so there is no reason to accept anything weaker.
-        let config = siem_tls::client_config(ca_file, siem_tls::KeyExchange::PostQuantum)?;
+        let kx = siem_tls::KeyExchange::PostQuantum;
+        let config = match cert {
+            Some((cert_file, key_file)) => {
+                siem_tls::client_config_with_cert(ca_file, cert_file, key_file, kx)?
+            }
+            None => siem_tls::client_config(ca_file, kx)?,
+        };
         let (name, _port) = server.rsplit_once(':').context("the server must be given as host:port")?;
         let name = ServerName::try_from(name.to_owned()).context("invalid server name")?;
         Ok(Transport { name, server, tls: TlsConnector::from(Arc::new(config)), host })

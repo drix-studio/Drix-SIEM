@@ -17,6 +17,11 @@ tcp_listen = "0.0.0.0:5514"
 listen = "0.0.0.0:6514"
 cert_file = "/run/secrets/collector_crt"
 key_file = "/run/secrets/collector_key"
+# Agent sign-in: only agents presenting a certificate signed by the agent CA may
+# connect, and the certificate's name becomes the device's host. Remove these two
+# lines to accept any TLS sender (no sign-in).
+client_ca_file = "/run/secrets/agent_ca_crt"
+revocation_file = "/srv/agent-state/revoked"
 
 [spool]
 dir = "/var/lib/siem/spool"

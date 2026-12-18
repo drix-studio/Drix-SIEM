@@ -69,6 +69,19 @@ const SCHEMA: &str = "
         status   TEXT,
         note     TEXT NOT NULL
     ) STRICT;
+    -- One row per agent certificate the SIEM has issued, for the Devices page and
+    -- for revocation. The private key is never stored; it is only shipped once in the
+    -- installer.
+    CREATE TABLE IF NOT EXISTS agent_certs (
+        serial     TEXT PRIMARY KEY,
+        name       TEXT NOT NULL,
+        issued_at  INTEGER NOT NULL,
+        issued_by  TEXT NOT NULL,
+        revoked_at INTEGER,
+        revoked_by TEXT
+    ) STRICT;
+    CREATE INDEX IF NOT EXISTS agent_certs_by_name ON agent_certs (name);
+
     CREATE INDEX IF NOT EXISTS alert_activity_by_alert ON alert_activity (alert_id, id);
     CREATE TRIGGER IF NOT EXISTS alert_activity_no_update BEFORE UPDATE ON alert_activity
         BEGIN SELECT RAISE(ABORT, 'alert_activity is append-only'); END;
@@ -106,6 +119,17 @@ pub struct UserInfo {
     pub username: String,
     pub role: String,
     pub created_at: DateTime<Utc>,
+}
+
+/// An issued agent certificate, for the Devices page and revocation.
+#[derive(Debug, Clone)]
+pub struct AgentCert {
+    pub serial: String,
+    pub name: String,
+    pub issued_at: DateTime<Utc>,
+    pub issued_by: String,
+    pub revoked_at: Option<DateTime<Utc>>,
+    pub revoked_by: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -604,6 +628,62 @@ impl Store {
                 ))
             })?
             .collect()
+        })
+        .await
+    }
+
+    pub async fn record_agent_cert(&self, serial: &str, name: &str, issued_by: &str) -> anyhow::Result<()> {
+        let (serial, name, by) = (serial.to_owned(), name.to_owned(), issued_by.to_owned());
+        self.run(move |db| {
+            db.execute(
+                "INSERT INTO agent_certs (serial, name, issued_at, issued_by) VALUES (?1, ?2, ?3, ?4)",
+                params![serial, name, Utc::now().timestamp(), by],
+            )
+        })
+        .await
+        .map(drop)
+    }
+
+    /// Every issued certificate, newest first.
+    pub async fn agent_certs(&self) -> anyhow::Result<Vec<AgentCert>> {
+        self.run(|db| {
+            db.prepare(
+                "SELECT serial, name, issued_at, issued_by, revoked_at, revoked_by
+                 FROM agent_certs ORDER BY issued_at DESC",
+            )?
+            .query_map([], |row| {
+                Ok(AgentCert {
+                    serial: row.get(0)?,
+                    name: row.get(1)?,
+                    issued_at: DateTime::from_timestamp(row.get(2)?, 0).unwrap_or_default(),
+                    issued_by: row.get(3)?,
+                    revoked_at: row.get::<_, Option<i64>>(4)?.and_then(|t| DateTime::from_timestamp(t, 0)),
+                    revoked_by: row.get(5)?,
+                })
+            })?
+            .collect()
+        })
+        .await
+    }
+
+    /// Marks a certificate revoked. Returns false if unknown or already revoked.
+    pub async fn revoke_agent_cert(&self, serial: &str, by: &str) -> anyhow::Result<bool> {
+        let (serial, by) = (serial.to_owned(), by.to_owned());
+        self.run(move |db| {
+            Ok(db.execute(
+                "UPDATE agent_certs SET revoked_at = ?2, revoked_by = ?3 WHERE serial = ?1 AND revoked_at IS NULL",
+                params![serial, Utc::now().timestamp(), by],
+            )? == 1)
+        })
+        .await
+    }
+
+    /// The serials of every revoked certificate, for the file the collector reads.
+    pub async fn revoked_serials(&self) -> anyhow::Result<Vec<String>> {
+        self.run(|db| {
+            db.prepare("SELECT serial FROM agent_certs WHERE revoked_at IS NOT NULL ORDER BY serial")?
+                .query_map([], |row| row.get(0))?
+                .collect()
         })
         .await
     }

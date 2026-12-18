@@ -68,7 +68,8 @@ COPY --from=agent-windows /siem-agent.exe /windows-x86_64/siem-agent.exe
 FROM debian:bookworm-slim AS base
 # The volume mounted on /var/lib/siem inherits this ownership when first created.
 RUN useradd --system --uid 10001 --no-create-home siem && \
-    install -d -o siem -g siem -m 700 /var/lib/siem
+    install -d -o siem -g siem -m 700 /var/lib/siem && \
+    install -d -o siem -g siem -m 755 /srv/agent-state
 USER siem
 
 FROM base AS collector

@@ -41,6 +41,9 @@ pub struct Tls {
     /// (X25519MLKEM768), instead of falling back to plain X25519.
     #[serde(default)]
     pub post_quantum_only: bool,
+    /// File of revoked agent-certificate serials (agent sign-in). A revoked agent is
+    /// refused. Only meaningful together with client_ca_file.
+    pub revocation_file: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, Deserialize)]

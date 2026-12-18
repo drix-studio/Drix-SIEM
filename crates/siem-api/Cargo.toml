@@ -18,6 +18,7 @@ chrono = { version = "0.4.46", default-features = false, features = ["std", "clo
 clap = { version = "4.6.10", features = ["derive"] }
 flate2 = "1.1.11"
 getrandom = "0.4.4"
+rcgen = { version = "0.14.12", features = ["pem", "x509-parser"] }
 rpassword = "7.5.5"
 rusqlite = { version = "0.44.0", features = ["bundled"] }
 rustls-pki-types = "1.16.0"
@@ -39,7 +40,6 @@ x509-parser = "0.18.1"
 zip = { version = "9.9.0", default-features = false, features = ["deflate"] }
 
 [dev-dependencies]
-rcgen = "0.14.12"
 http-body-util = "0.1.5"
 tempfile = "3.27.0"
 tower = { version = "0.5.3", features = ["util"] }

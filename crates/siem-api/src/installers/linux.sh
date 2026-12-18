@@ -70,6 +70,17 @@ cat > "$CONF/ca.crt" <<'CERTIFICATE'
 {{CA}}
 CERTIFICATE
 chmod 644 "$CONF/ca.crt"
+# This device's sign-in certificate and private key. The agent presents them so the
+# collector knows it is enrolled; the key is readable only by the agent's user.
+cat > "$CONF/agent.crt" <<'CERTIFICATE'
+{{DEVICE_CERT}}
+CERTIFICATE
+cat > "$CONF/agent.key" <<'PRIVATEKEY'
+{{DEVICE_KEY}}
+PRIVATEKEY
+chmod 644 "$CONF/agent.crt"
+chmod 640 "$CONF/agent.key"
+chown root:drix-agent "$CONF/agent.key"
 install -m 755 "$TMP/drix-agent" "$BIN"
 
 cat > "$UNIT" <<UNIT
@@ -79,7 +90,7 @@ Wants=network-online.target
 After=network-online.target
 
 [Service]
-ExecStart=$BIN --server $SERVER --ca-file $CONF/ca.crt
+ExecStart=$BIN --server $SERVER --ca-file $CONF/ca.crt --cert-file $CONF/agent.crt --key-file $CONF/agent.key
 User=drix-agent
 Group=drix-agent
 SupplementaryGroups=$GROUPS_LINE

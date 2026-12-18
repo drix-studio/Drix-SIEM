@@ -27,6 +27,7 @@ thiserror = "2.0.21"
 tokio = { version = "1.54.2", features = ["macros", "rt-multi-thread", "net", "io-util", "sync", "time", "signal", "fs"] }
 tokio-rustls = { version = "0.26.6", default-features = false, features = ["aws-lc-rs", "logging"] }
 tokio-util = { version = "0.7.20", features = ["codec", "rt"] }
+x509-parser = "0.18.1"
 toml = "1.2.3"
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }

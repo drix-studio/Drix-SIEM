@@ -43,6 +43,11 @@ pub struct AgentsConfig {
     pub collector_cert_file: PathBuf,
     /// Port of the collector's TLS listener, as devices see it.
     pub port: u16,
+    /// The agent CA that signs per-device client certificates (agent sign-in).
+    pub agent_ca_cert: PathBuf,
+    pub agent_ca_key: PathBuf,
+    /// File of revoked serials the collector reads. The API rewrites it on each revoke.
+    pub revocation_file: PathBuf,
 }
 
 /// The agents, compressed once and kept: compressing 20 MB takes a moment.
@@ -72,6 +77,9 @@ pub struct Request {
     system: String,
     /// One of `Info::servers`.
     server: String,
+    /// The name this device gets in the SIEM — the certificate's identity. The
+    /// collector uses it as the device's host, so it cannot claim another's name.
+    name: String,
 }
 
 pub async fn info(State(state): State<Arc<AppState>>, user: CurrentUser) -> Result<Json<Info>, ApiError> {
@@ -104,13 +112,28 @@ pub async fn installer(
             "the collector's certificate does not contain that name".to_owned(),
         ));
     }
+    let name = request.name.trim();
+    if name.is_empty()
+        || name.len() > 64
+        || !name.chars().all(|c| c.is_ascii_alphanumeric() || "-._".contains(c))
+    {
+        return Err(ApiError::BadRequest(
+            "a device name is 1-64 letters, digits, '-', '.' or '_'".to_owned(),
+        ));
+    }
     let (template, file_name, content_type) = match request.system.as_str() {
         "linux" => (LINUX, "install-drix-agent.sh", "text/x-shellscript; charset=utf-8"),
         "windows" => (WINDOWS, "drix-agent-windows.zip", "application/zip"),
         _ => return Err(ApiError::BadRequest("system must be linux or windows".to_owned())),
     };
-    let detail = json!({ "system": request.system, "server": request.server });
-    state.store.audit(&user.username, &user.ip.to_string(), "agent.download", "success", detail).await?;
+    // Sign a per-device certificate and record it; the installer bundles it, and the
+    // agent presents it so the collector knows the device is enrolled.
+    let device = crate::signing::issue(&config.agent_ca_cert, &config.agent_ca_key, name)
+        .map_err(|e| ApiError::Internal(e.context("issuing the agent certificate")))?;
+    state.store.record_agent_cert(&device.serial, name, &user.username).await?;
+    let detail =
+        json!({ "system": request.system, "server": request.server, "name": name, "serial": device.serial });
+    state.store.audit(&user.username, &user.ip.to_string(), "agent.enroll", "success", detail).await?;
 
     let packed = state.packed.0.get_or_try_init(|| pack(config.dir.clone())).await?;
     let ca = std::fs::read_to_string(&config.ca_file).map_err(anyhow::Error::from)?;
@@ -122,7 +145,10 @@ pub async fn installer(
     let mut script = template
         .replace("{{GENERATED}}", &Utc::now().format("%Y-%m-%d %H:%M UTC").to_string())
         .replace("{{SERVER}}", &server)
-        .replace("{{CA}}", ca.trim());
+        .replace("{{NAME}}", name)
+        .replace("{{CA}}", ca.trim())
+        .replace("{{DEVICE_CERT}}", device.cert_pem.trim())
+        .replace("{{DEVICE_KEY}}", device.key_pem.trim());
     for (name, payload) in packed {
         script = script
             .replace(&format!("{{{{AGENT_{name}}}}}"), &payload.base64)
@@ -134,7 +160,7 @@ pub async fn installer(
         let script = script.replace('\n', "\r\n");
         let exe = packed.iter().find(|(name, _)| *name == "WINDOWS").and_then(|(_, p)| p.raw.clone());
         let exe = exe.ok_or_else(|| anyhow::anyhow!("no Windows agent"))?;
-        windows_zip(&script, &exe, &server)?
+        windows_zip(&script, &exe, &server, &device)?
     } else {
         script.into_bytes()
     };
@@ -148,27 +174,121 @@ pub async fn installer(
     ))
 }
 
-fn windows_zip(script: &str, exe: &[u8], server: &str) -> anyhow::Result<Vec<u8>> {
+fn windows_zip(
+    script: &str,
+    exe: &[u8],
+    server: &str,
+    device: &crate::signing::DeviceCert,
+) -> anyhow::Result<Vec<u8>> {
     use zip::write::SimpleFileOptions;
     let readme = format!(
         "Drix SIEM agent for Windows\r\n\r\n\
          1. Unpack this zip file (right-click, Extract All).\r\n\
          2. Open PowerShell as administrator in the unpacked folder.\r\n\
          3. Run: powershell -ExecutionPolicy Bypass -File .\\install-drix-agent.ps1\r\n\r\n\
-         The agent sends this computer's security events to {server}.\r\n\
+         The agent sends this computer's security events to {server}. It includes this\r\n\
+         computer's sign-in certificate and private key; keep the folder private.\r\n\
          To remove it, run the same command with -Uninstall at the end.\r\n"
     );
     let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
     let options = SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+    // The agent certificate and key travel as files beside the script; the installer
+    // moves them into a protected folder.
     for (name, bytes) in [
         ("install-drix-agent.ps1", script.as_bytes()),
         ("drix-agent.exe", exe),
+        ("drix-agent.crt", device.cert_pem.as_bytes()),
+        ("drix-agent.key", device.key_pem.as_bytes()),
         ("README.txt", readme.as_bytes()),
     ] {
         zip.start_file(name, options)?;
         zip.write_all(bytes)?;
     }
     Ok(zip.finish()?.into_inner())
+}
+
+/// Lists the issued agent certificates, newest first.
+pub async fn certs(
+    State(state): State<Arc<AppState>>,
+    user: CurrentUser,
+) -> Result<Json<Vec<CertRow>>, ApiError> {
+    user.require(crate::perm::Permission::ManageDevices)?;
+    let rows = state.store.agent_certs().await?.into_iter().map(CertRow::from).collect();
+    Ok(Json(rows))
+}
+
+/// Revokes a certificate and rewrites the file the collector reads.
+pub async fn revoke(
+    State(state): State<Arc<AppState>>,
+    user: CurrentUser,
+    axum::extract::Path(serial): axum::extract::Path<String>,
+) -> Result<axum::http::StatusCode, ApiError> {
+    user.require(crate::perm::Permission::ManageDevices)?;
+    let config = state.agents.as_ref().ok_or(ApiError::NotFound)?;
+    if !state.store.revoke_agent_cert(&serial, &user.username).await? {
+        return Err(ApiError::NotFound);
+    }
+    write_revocation_file(&state.store, &config.revocation_file).await?;
+    state
+        .store
+        .audit(&user.username, &user.ip.to_string(), "agent.revoke", "success", json!({ "serial": serial }))
+        .await?;
+    Ok(axum::http::StatusCode::NO_CONTENT)
+}
+
+#[derive(Serialize)]
+pub struct CertRow {
+    serial: String,
+    name: String,
+    #[serde(serialize_with = "rfc3339")]
+    issued_at: chrono::DateTime<chrono::Utc>,
+    issued_by: String,
+    revoked: bool,
+    #[serde(serialize_with = "rfc3339_opt")]
+    revoked_at: Option<chrono::DateTime<chrono::Utc>>,
+    revoked_by: Option<String>,
+}
+
+impl From<crate::store::AgentCert> for CertRow {
+    fn from(c: crate::store::AgentCert) -> Self {
+        CertRow {
+            serial: c.serial,
+            name: c.name,
+            issued_at: c.issued_at,
+            issued_by: c.issued_by,
+            revoked: c.revoked_at.is_some(),
+            revoked_at: c.revoked_at,
+            revoked_by: c.revoked_by,
+        }
+    }
+}
+
+fn rfc3339<S: serde::Serializer>(t: &chrono::DateTime<chrono::Utc>, s: S) -> Result<S::Ok, S::Error> {
+    s.serialize_str(&t.to_rfc3339_opts(chrono::SecondsFormat::Secs, true))
+}
+fn rfc3339_opt<S: serde::Serializer>(
+    t: &Option<chrono::DateTime<chrono::Utc>>,
+    s: S,
+) -> Result<S::Ok, S::Error> {
+    match t {
+        Some(t) => rfc3339(t, s),
+        None => s.serialize_none(),
+    }
+}
+
+/// Writes the revoked serials (one per line) so the collector can read them. Called
+/// on every revoke and once at startup.
+pub async fn write_revocation_file(store: &crate::store::Store, path: &Path) -> Result<(), ApiError> {
+    let serials = store.revoked_serials().await?;
+    let body = serials.join("\n");
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(anyhow::Error::from)?;
+    }
+    let tmp = path.with_extension("tmp");
+    // Write-then-rename, so the collector never reads a half-written file.
+    std::fs::write(&tmp, body).map_err(anyhow::Error::from)?;
+    std::fs::rename(&tmp, path).map_err(anyhow::Error::from)?;
+    Ok(())
 }
 
 /// The DNS names and IP addresses in a PEM certificate's subjectAltName.

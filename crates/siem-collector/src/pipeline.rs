@@ -99,5 +99,10 @@ fn to_event(line: &RawLine, zone: Tz) -> Event {
     if line.truncated {
         event.tag("truncated");
     }
+    // A signed-in agent's host is its certificate name, not a value it chose itself.
+    if let Some(identity) = &line.identity {
+        event.host = identity.to_string();
+        event.tag("signed_in");
+    }
     event
 }

@@ -70,9 +70,10 @@ services:
       - "${SIEM_SYSLOG_BIND:-0.0.0.0}:514:5514/udp"
       - "${SIEM_SYSLOG_BIND:-0.0.0.0}:514:5514/tcp"
       - "${SIEM_SYSLOG_BIND:-0.0.0.0}:6514:6514/tcp"
-    secrets: [ch_ingest_password, ca_crt, collector_crt, collector_key]
+    secrets: [ch_ingest_password, ca_crt, collector_crt, collector_key, agent_ca_crt]
     volumes:
       - collector-data:/var/lib/siem
+      - agent-state:/srv/agent-state:ro
       - ./deploy/config/collector.docker.toml:/etc/siem/collector.toml:ro
     # Gives the collector time to write its buffer to disk.
     stop_grace_period: 45s
@@ -123,9 +124,10 @@ services:
       backend: {}
       web: { ipv4_address: 172.31.253.3 }
     # collector_crt: a public certificate; the names in it are what agents may use.
-    secrets: [ch_read_password, ca_crt, api_crt, api_key, collector_crt]
+    secrets: [ch_read_password, ca_crt, api_crt, api_key, collector_crt, agent_ca_crt, agent_ca_key]
     volumes:
       - api-data:/var/lib/siem
+      - agent-state:/srv/agent-state
       - ./deploy/config/api.docker.toml:/etc/siem/api.toml:ro
     depends_on:
       migrate: { condition: service_completed_successfully }
@@ -144,6 +146,8 @@ volumes:
   clickhouse-data:
   collector-data:
   api-data:
+  # Shared between the API (writes the revoked list) and the collector (reads it).
+  agent-state:
 
 secrets:
   ch_admin_password: { file: ./secrets/ch_admin_password }
@@ -159,3 +163,5 @@ secrets:
   api_key: { file: ./secrets/api.key }
   proxy_crt: { file: ./secrets/proxy.crt }
   proxy_key: { file: ./secrets/proxy.key }
+  agent_ca_crt: { file: ./secrets/agent-ca.crt }
+  agent_ca_key: { file: ./secrets/agent-ca.key }

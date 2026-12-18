@@ -76,6 +76,7 @@ impl Collector {
             limits: config.limits.clone(),
             shutdown: shutdown.clone(),
             connections: connections.clone(),
+            revocation_file: config.tls.as_ref().and_then(|t| t.revocation_file.clone()).map(Arc::new),
         };
 
         // Bind everything before spawning anything, so a port conflict is a clean

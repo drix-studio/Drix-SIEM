@@ -40,6 +40,9 @@ enum Command {
     /// List the roles and their permissions.
     #[command(subcommand)]
     Role(RoleCommand),
+    /// Issue a sign-in certificate for a local agent (used by scripts/mac-logs.sh).
+    /// Prints the certificate then the private key to standard output.
+    AgentCert { name: String },
     /// Print the newest audit log entries.
     Audit {
         #[arg(long, default_value_t = 50)]
@@ -102,6 +105,22 @@ async fn main() -> anyhow::Result<()> {
     match cli.command {
         Command::Run => run(config, store).await,
         Command::User(command) => manage_users(command, &store).await,
+        Command::AgentCert { name } => {
+            let agents = config.agents.as_ref().context("agent sign-in is not configured in api.toml")?;
+            let device = siem_api::signing::issue(&agents.agent_ca_cert, &agents.agent_ca_key, &name)?;
+            store.record_agent_cert(&device.serial, &name, "(command line)").await?;
+            store
+                .audit(
+                    "(command line)",
+                    "",
+                    "agent.enroll",
+                    "success",
+                    json!({ "name": name, "serial": device.serial }),
+                )
+                .await?;
+            print!("{}{}", device.cert_pem, device.key_pem);
+            Ok(())
+        }
         Command::Role(RoleCommand::List) => {
             for role in store.roles().await? {
                 let perms: Vec<&str> = role.permissions.iter().map(|p| p.as_str()).collect();
@@ -142,6 +161,11 @@ async fn run(config: Config, store: Store) -> anyhow::Result<()> {
             .context("loading the TLS certificate and key")?;
     tls.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
     let tls = RustlsConfig::from_config(Arc::new(tls));
+    if let Some(agents) = &config.agents {
+        siem_api::agents::write_revocation_file(&store, &agents.revocation_file)
+            .await
+            .context("writing the agent revocation file")?;
+    }
     let app = router(
         AppState::new(store, clickhouse, config.trusted_proxies.clone(), config.agents.clone())?,
         &config.web_dir,

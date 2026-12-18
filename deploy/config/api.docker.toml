@@ -19,3 +19,8 @@ dir = "/srv/agents"
 ca_file = "/run/secrets/ca_crt"
 collector_cert_file = "/run/secrets/collector_crt"
 port = 6514
+# Agent sign-in: the CA that signs per-device certificates, and the revocation list
+# the collector reads (on the shared agent-state volume).
+agent_ca_cert = "/run/secrets/agent_ca_crt"
+agent_ca_key = "/run/secrets/agent_ca_key"
+revocation_file = "/srv/agent-state/revoked"

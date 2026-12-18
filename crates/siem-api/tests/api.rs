@@ -504,11 +504,21 @@ async fn installers_contain_the_agent_the_ca_and_a_certified_address() {
         "-----BEGIN CERTIFICATE-----\nTESTCA\n-----END CERTIFICATE-----\n",
     )
     .unwrap();
+    // An agent CA for sign-in.
+    let aca_key = rcgen::KeyPair::generate().unwrap();
+    let mut aca_params = rcgen::CertificateParams::new(vec![]).unwrap();
+    aca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Constrained(0));
+    let aca = aca_params.self_signed(&aca_key).unwrap();
+    std::fs::write(dir.path().join("agent-ca.crt"), aca.pem()).unwrap();
+    std::fs::write(dir.path().join("agent-ca.key"), aca_key.serialize_pem()).unwrap();
     let config = siem_api::agents::AgentsConfig {
         dir: dir.path().to_owned(),
         ca_file: dir.path().join("ca.crt"),
         collector_cert_file: dir.path().join("collector.crt"),
         port: 6514,
+        agent_ca_cert: dir.path().join("agent-ca.crt"),
+        agent_ca_key: dir.path().join("agent-ca.key"),
+        revocation_file: dir.path().join("agents/revoked"),
     };
     let api = build(vec![], Some(config)).await;
     let cookie = api.session().await;
@@ -517,12 +527,12 @@ async fn installers_contain_the_agent_the_ca_and_a_certified_address() {
     assert_eq!(info["servers"], json!(["siem.lab", "192.168.1.20"]), "Docker-only names are left out");
     assert_eq!(info["systems"], json!(["linux", "windows"]));
 
-    let bad = api.get("/api/agent/installer?system=linux&server=evil.example", &cookie).await;
+    let bad = api.get("/api/agent/installer?system=linux&server=evil.example&name=x", &cookie).await;
     assert_eq!(bad.status(), StatusCode::BAD_REQUEST, "only names from the certificate");
-    let bad = api.get("/api/agent/installer?system=macos&server=siem.lab", &cookie).await;
+    let bad = api.get("/api/agent/installer?system=macos&server=siem.lab&name=x", &cookie).await;
     assert_eq!(bad.status(), StatusCode::BAD_REQUEST);
 
-    let response = api.get("/api/agent/installer?system=linux&server=siem.lab", &cookie).await;
+    let response = api.get("/api/agent/installer?system=linux&server=siem.lab&name=web-01", &cookie).await;
     assert_eq!(response.status(), StatusCode::OK);
     assert!(
         response.headers()[header::CONTENT_DISPOSITION].to_str().unwrap().contains("install-drix-agent.sh")
@@ -547,7 +557,7 @@ async fn installers_contain_the_agent_the_ca_and_a_certified_address() {
     let sha: String = sha2::Sha256::digest(b"agent for x86").iter().map(|b| format!("{b:02x}")).collect();
     assert!(script.contains(&sha));
 
-    let windows = api.get("/api/agent/installer?system=windows&server=192.168.1.20", &cookie).await;
+    let windows = api.get("/api/agent/installer?system=windows&server=192.168.1.20&name=pc-7", &cookie).await;
     assert!(
         windows.headers()[header::CONTENT_DISPOSITION].to_str().unwrap().contains("drix-agent-windows.zip")
     );
@@ -564,8 +574,33 @@ async fn installers_contain_the_agent_the_ca_and_a_certified_address() {
     let sha: String = sha2::Sha256::digest(b"agent for windows").iter().map(|b| format!("{b:02x}")).collect();
     assert!(script.contains(&sha) && !script.contains("{{"));
 
-    let log = api.store.audit_entries(AuditFilter::newest(5)).await.unwrap();
-    assert_eq!(log.iter().filter(|e| e.action == "agent.download").count(), 2);
+    // The Windows zip carries the device certificate and key as files.
+    let mut names: Vec<String> = Vec::new();
+    for i in 0..zip.len() {
+        {
+            let f = zip.by_index(i).unwrap();
+            names.push(f.name().unwrap().into_owned());
+        }
+    }
+    assert!(names.contains(&"drix-agent.crt".to_owned()) && names.contains(&"drix-agent.key".to_owned()));
+
+    // Two installers downloaded -> two certificates issued and recorded.
+    let log = api.store.audit_entries(AuditFilter::newest(10)).await.unwrap();
+    assert_eq!(log.iter().filter(|e| e.action == "agent.enroll").count(), 2);
+    let certs = api.store.agent_certs().await.unwrap();
+    assert_eq!(certs.len(), 2);
+    assert!(certs.iter().any(|c| c.name == "web-01") && certs.iter().any(|c| c.name == "pc-7"));
+
+    // Revoking one writes it to the revocation file the collector reads.
+    let serial = certs.iter().find(|c| c.name == "web-01").unwrap().serial.clone();
+    assert_eq!(
+        api.post(&format!("/api/agent/certs/{serial}/revoke"), &cookie, json!({})).await.status(),
+        StatusCode::NO_CONTENT
+    );
+    let revoked = std::fs::read_to_string(dir.path().join("agents/revoked")).unwrap();
+    assert_eq!(revoked.trim(), serial);
+    // A viewer-less check: revoke needs the manage_devices permission (ana is admin, ok).
+    assert_eq!(api.get("/api/agent/certs", &cookie).await.status(), StatusCode::OK);
 }
 
 #[tokio::test]
