@@ -36,23 +36,6 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry,id=cargo-registry-x86_64
     --mount=type=cache,target=/build/target,id=agent-target-x86_64 \
     cargo build --release --locked -p siem-agent && cp target/release/siem-agent /siem-agent
 
-# Cross-compile the ARM agent on the build host instead of asking Docker to
-# emulate an ARM container. This is required on ordinary x86_64 Ubuntu hosts.
-FROM --platform=$BUILDPLATFORM rust:1.94-alpine AS agent-linux-aarch64
-RUN apk add --no-cache build-base cmake perl
-RUN apk add --no-cache aarch64-linux-musl && \
-    rustup target add aarch64-unknown-linux-musl
-ENV CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER=aarch64-linux-musl-gcc
-WORKDIR /build
-COPY Cargo.toml Cargo.lock ./
-COPY crates crates
-COPY deploy/config deploy/config
-COPY deploy/rules deploy/rules
-RUN --mount=type=cache,target=/usr/local/cargo/registry,id=cargo-registry-aarch64 \
-    --mount=type=cache,target=/build/target,id=agent-target-aarch64 \
-    cargo build --release --locked -p siem-agent --target aarch64-unknown-linux-musl && \
-    cp target/aarch64-unknown-linux-musl/release/siem-agent /siem-agent
-
 FROM rust:1.94-slim-bookworm AS agent-windows
 RUN apt-get update && apt-get install -y --no-install-recommends gcc-mingw-w64-x86-64 cmake nasm perl \
     && rm -rf /var/lib/apt/lists/* && rustup target add x86_64-pc-windows-gnu
@@ -68,7 +51,6 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
 
 FROM scratch AS agents
 COPY --from=agent-linux-x86_64 /siem-agent /linux-x86_64/siem-agent
-COPY --from=agent-linux-aarch64 /siem-agent /linux-aarch64/siem-agent
 COPY --from=agent-windows /siem-agent.exe /windows-x86_64/siem-agent.exe
 
 FROM debian:bookworm-slim AS base
