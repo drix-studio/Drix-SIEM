@@ -10,6 +10,16 @@
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")"
 
+# Keep the host services on the Ubuntu server's native architecture.
+host_os=$(uname -s)
+host_arch=$(uname -m)
+case "$host_os:$host_arch" in
+    Linux:x86_64|Linux:amd64|Darwin:x86_64|Darwin:amd64) docker_arch=amd64 ;;
+    Linux:aarch64|Linux:arm64|Darwin:aarch64|Darwin:arm64) docker_arch=arm64 ;;
+    *) printf 'Error: unsupported platform: %s %s\n' "$host_os" "$host_arch" >&2; exit 1 ;;
+esac
+export DOCKER_DEFAULT_PLATFORM="linux/$docker_arch"
+
 config=deploy/config/collector.docker.toml
 detect_config=deploy/config/detect.docker.toml
 interactive=true
@@ -78,7 +88,7 @@ detect_zone() {
 # Best guess at this machine's LAN address (a suggestion for the certificate).
 detect_ip() {
     local ip=""
-    if command -v ipconfig >/dev/null 2>&1; then
+    if [ "$host_os" = Darwin ] && command -v ipconfig >/dev/null 2>&1; then
         for i in en0 en1 en2; do
             ip=$(ipconfig getifaddr "$i" 2>/dev/null || true)
             [ -n "$ip" ] && break
@@ -200,7 +210,7 @@ if [ -z "$(docker compose exec -T api siem-api user list)" ]; then
     fi
 fi
 
-if [ "$(uname)" = Darwin ] && $interactive && command -v cargo >/dev/null; then
+if [ "$host_os" = Darwin ] && $interactive && command -v cargo >/dev/null; then
     step "Logs from this Mac"
     info "The SIEM can collect this Mac's own security events: screen locks, sudo, permission"
     info "requests, malware scans, and which programs connect to which addresses."
