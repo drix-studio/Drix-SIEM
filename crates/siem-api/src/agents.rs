@@ -86,8 +86,10 @@ pub async fn info(State(state): State<Arc<AppState>>, user: CurrentUser) -> Resu
     user.require(Permission::ManageDevices)?;
     let config = state.agents.as_ref().ok_or(ApiError::NotFound)?;
     let mut systems = Vec::new();
+    // Advertise Linux when at least one supported Linux binary is available.
+    // A server build may intentionally contain only the native architecture.
     if config.dir.join("linux-x86_64/siem-agent").exists()
-        && config.dir.join("linux-aarch64/siem-agent").exists()
+        || config.dir.join("linux-aarch64/siem-agent").exists()
     {
         systems.push("linux");
     }
