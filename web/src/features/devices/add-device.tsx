@@ -66,18 +66,6 @@ function Steps({ kind, info }: { kind: Kind; info: AgentInfo }) {
   const usable = info.servers.filter((s) => !LOCAL.includes(s))
   const [server, setServer] = useState(usable[0] ?? info.servers[0] ?? '')
   const [name, setName] = useState('')
-  if (kind === 'mac') {
-    return (
-      <Instructions>
-        <Step n={1}>
-          In the Drix SIEM folder on this Mac, run:
-          <Command text="./start.sh mac-logs on" />
-          It sends screen locks, failed passwords, sudo, privacy prompts and malware scans, and stops with{' '}
-          <code className="font-mono">./start.sh mac-logs off</code>.
-        </Step>
-      </Instructions>
-    )
-  }
   const chooser = (
     <ServerChoice servers={info.servers} usable={usable} value={server} onChange={setServer} port={kind === 'unifi' ? 514 : info.port} />
   )
