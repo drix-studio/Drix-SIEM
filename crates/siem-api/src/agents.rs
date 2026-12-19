@@ -86,7 +86,10 @@ pub struct Request {
     name: String,
 }
 
-pub async fn info(State(state): State<Arc<AppState>>, user: CurrentUser) -> Result<Json<Info>, ApiError> {
+pub async fn info(
+    State(state): State<Arc<AppState>>,
+    user: CurrentUser,
+) -> Result<impl IntoResponse, ApiError> {
     user.require(Permission::ManageDevices)?;
     let config = state.agents.as_ref().ok_or(ApiError::NotFound)?;
     let mut systems = Vec::new();
@@ -105,7 +108,12 @@ pub async fn info(State(state): State<Arc<AppState>>, user: CurrentUser) -> Resu
     if config.dir.join("windows-x86_64/siem-agent.exe").exists() {
         systems.push("windows");
     }
-    Ok(Json(Info { servers: servers(&config.collector_cert_file)?, port: config.port, systems }))
+    // Never cache: which agents are bundled and which names the certificate carries
+    // can change between builds, so the browser must always ask.
+    Ok((
+        [(CACHE_CONTROL, "no-store")],
+        Json(Info { servers: servers(&config.collector_cert_file)?, port: config.port, systems }),
+    ))
 }
 
 pub async fn installer(
