@@ -75,16 +75,17 @@ SHA-256 before installing it.
 What the agent (`crates/siem-agent`) reports:
 
 - **Linux**, from the systemd journal: SSH logins (failed, succeeded, unknown user names),
-- **Windows**, from the Event Log: logons (with remote desktop), failed logons with the
-  reason, lockouts, accounts created, changed or deleted, members added to groups (with
-  a mark for administrators), cleared logs, new services and scheduled tasks, audit
-  policy changes, Microsoft Defender findings and real-time protection being turned off,
-  and PowerShell scripts that look like attack tools.
   `sudo`, `su`, `pkexec`, console logins, new and deleted users, group changes (with a mark
   for sudo, wheel, docker and the like), password changes, `crontab` edits, AppArmor
   denials, Proxmox web logins and VM or container starts, stops, creation and deletion, and
   firewall drops logged by iptables, nftables or ufw. From `/var/log/dpkg.log`: installed
   and removed packages.
+- **Windows**, from the Event Log: logons (with remote desktop), run-as (explicit-credential)
+  logons, failed logons with the reason, lockouts, accounts created, changed or deleted,
+  members added to groups (with a mark for administrators), cleared logs, new/changed
+  services and scheduled tasks, audit policy changes, Microsoft Defender detections and the
+  action taken and real-time protection being turned off, and PowerShell scripts that look
+  like attack tools.
 - **macOS**, from the unified log: screen locks and wrong passwords, remote logins over SSH,
   `sudo`, admin rights, apps asking for the camera or microphone, and XProtect.
 - **Everywhere:** which programs connect to which addresses, which ports are open, and

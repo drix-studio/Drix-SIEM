@@ -27,10 +27,13 @@ use crate::queue::Queue;
 const CHANNELS: &[(&str, &[u32])] = &[
     (
         "Security",
-        &[4624, 4625, 4740, 4720, 4722, 4723, 4724, 4725, 4726, 4728, 4732, 4756, 1102, 4719, 4697, 4698],
+        &[
+            4624, 4625, 4648, 4740, 4720, 4722, 4723, 4724, 4725, 4726, 4728, 4732, 4756, 1102, 4719, 4697,
+            4698, 4699, 4702,
+        ],
     ),
     ("System", &[7045, 104]),
-    ("Microsoft-Windows-Windows Defender/Operational", &[1116, 5001]),
+    ("Microsoft-Windows-Windows Defender/Operational", &[1116, 1117, 5001]),
     ("Microsoft-Windows-PowerShell/Operational", &[4104]),
 ];
 const POLL: Duration = Duration::from_secs(5);
@@ -290,6 +293,35 @@ pub fn interpret(event: &WinEvent) -> Option<AgentEvent> {
             let reason = failure_reason(event.get("Status"), event.get("SubStatus"));
             logon(Outcome::Failure, user, ip(event.get("IpAddress")), event, reason)
         }
+        ("Security", 4648) => {
+            // A logon with explicit credentials: runas, a scheduled task, or an
+            // attacker moving sideways with a stolen account. Skip the machine's own.
+            let target = event.get("TargetUserName");
+            if system_account(actor) || system_account(target) || actor.eq_ignore_ascii_case(target) {
+                return None;
+            }
+            let server = event.get("TargetServerName");
+            let source = ip(event.get("IpAddress"));
+            let to = if server.is_empty() || server == "localhost" {
+                String::new()
+            } else {
+                format!(" on {server}")
+            };
+            let mut out = AgentEvent::new(
+                Category::Authentication,
+                "explicit_credentials_used",
+                format!("{actor} used the credentials of {target}{to}"),
+            )
+            .field("user", target)
+            .field("run_by", actor)
+            .field("target_server", server);
+            if let Some(ip) = source {
+                out = out.field("src_ip", ip);
+            }
+            out.process = event.get("ProcessName").rsplit('\\').next().unwrap_or_default().to_owned();
+            out.severity = Severity::Low;
+            out
+        }
         ("Security", 4740) => {
             let mut out = AgentEvent::new(
                 Category::Authentication,
@@ -376,29 +408,38 @@ pub fn interpret(event: &WinEvent) -> Option<AgentEvent> {
             out.severity = Severity::Medium;
             out
         }
-        ("Security", 4698) => {
+        ("Security", 4698 | 4699 | 4702) => {
             let name = event.get("TaskName");
+            let (event_type, verb, severity) = match event.id {
+                4698 => ("scheduled_task_created", "created", Severity::Medium),
+                4699 => ("scheduled_task_deleted", "deleted", Severity::Low),
+                _ => ("scheduled_task_updated", "updated", Severity::Low),
+            };
             let mut out = AgentEvent::new(
                 Category::System,
-                "scheduled_task_created",
-                format!("{actor} created the scheduled task {name}"),
+                event_type,
+                format!("{actor} {verb} the scheduled task {name}"),
             )
             .field("name", name)
             .field("user", actor);
-            out.severity = Severity::Medium;
+            out.severity = severity;
             out
         }
-        (channel, 1116) if channel.ends_with("Defender/Operational") => {
+        (channel, 1116 | 1117) if channel.ends_with("Defender/Operational") => {
             let threat = event.get("Threat Name");
-            let mut out = AgentEvent::new(
-                Category::IntrusionDetection,
-                "malware_detected",
-                format!("Microsoft Defender found {threat} in {}", event.get("Path")),
-            )
-            .field("threat", threat)
-            .field("path", event.get("Path"))
-            .field("user", event.get("Detection User").rsplit('\\').next().unwrap_or_default());
-            (out.severity, out.action) = (Severity::Critical, Action::Detected);
+            let (event_type, message) = if event.id == 1116 {
+                ("malware_detected", format!("Microsoft Defender found {threat} in {}", event.get("Path")))
+            } else {
+                let action = event.get("Action Name");
+                ("malware_action_taken", format!("Microsoft Defender {action} for {threat}"))
+            };
+            let mut out = AgentEvent::new(Category::IntrusionDetection, event_type, message)
+                .field("threat", threat)
+                .field("path", event.get("Path"))
+                .field("action_taken", event.get("Action Name"))
+                .field("user", event.get("Detection User").rsplit('\\').next().unwrap_or_default());
+            out.action = Action::Detected;
+            out.severity = if event.id == 1116 { Severity::Critical } else { Severity::High };
             out
         }
         (channel, 5001) if channel.ends_with("Defender/Operational") => {
@@ -664,6 +705,39 @@ mod tests {
             one(ps, 4104, &[("ScriptBlockText", "powershell -ExecutionPolicy Bypass -File build.ps1")]),
             None
         );
+    }
+
+    #[test]
+    fn explicit_credentials_tasks_and_defender_action() {
+        let runas = one(
+            "Security",
+            4648,
+            &[
+                ("SubjectUserName", "anna"),
+                ("TargetUserName", "Administrator"),
+                ("TargetServerName", "DC01"),
+                ("ProcessName", "C:\\Windows\\System32\\runas.exe"),
+                ("IpAddress", "10.0.0.9"),
+            ],
+        )
+        .unwrap();
+        assert_eq!((runas.event_type, get(&runas, "user")), ("explicit_credentials_used", Some("Administrator")));
+        assert_eq!((get(&runas, "run_by"), runas.process.as_str()), (Some("anna"), "runas.exe"));
+        // Noise: a service using its own account.
+        assert_eq!(
+            one("Security", 4648, &[("SubjectUserName", "anna"), ("TargetUserName", "anna")]),
+            None
+        );
+
+        let deleted = one("Security", 4699, &[("TaskName", "\\Evil"), ("SubjectUserName", "eve")]).unwrap();
+        assert_eq!((deleted.event_type, deleted.severity), ("scheduled_task_deleted", Severity::Low));
+        assert_eq!(one("Security", 4702, &[("TaskName", "\\X")]).unwrap().event_type, "scheduled_task_updated");
+
+        let defender = "Microsoft-Windows-Windows Defender/Operational";
+        let acted = one(defender, 1117, &[("Threat Name", "Trojan:Win32/Test"), ("Action Name", "Quarantine")])
+            .unwrap();
+        assert_eq!((acted.event_type, acted.severity), ("malware_action_taken", Severity::High));
+        assert_eq!(get(&acted, "action_taken"), Some("Quarantine"));
     }
 
     #[test]
