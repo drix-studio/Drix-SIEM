@@ -62,7 +62,7 @@ is_up() { probe >/dev/null; }
 
 up() { # up [docker compose options]
     if ! docker compose up -d "$@"; then
-        fail "could not start. If a port is in use, another program is listening on 514, 6514 or 8443."
+        fail "could not start. If a port is in use, another program is listening on 80, 514, 6514 or 8443."
     fi
     for _ in $(seq 30); do
         if is_up; then

@@ -103,6 +103,61 @@ static_resources:
                       "@type": type.googleapis.com/envoy.extensions.filters.http.router.v3.Router
                       suppress_envoy_headers: true
 
+    # Plaintext HTTP, only to bounce browsers to HTTPS. Nothing is proxied here: it
+    # answers every request with a 301 to the same host on the TLS port, so a
+    # mistyped http:// URL (or someone who drops the scheme) still lands on the
+    # encrypted page. No request body or header ever reaches the API over this.
+    - name: http
+      address: { socket_address: { address: 0.0.0.0, port_value: 8080 } }
+      per_connection_buffer_limit_bytes: 16384
+      filter_chains:
+        - filters:
+            - name: envoy.filters.network.http_connection_manager
+              typed_config:
+                "@type": type.googleapis.com/envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager
+                stat_prefix: http_redirect
+                codec_type: AUTO
+                use_remote_address: true
+                xff_num_trusted_hops: 0
+                normalize_path: true
+                merge_slashes: true
+                server_header_transformation: PASS_THROUGH
+                request_headers_timeout: 10s
+                stream_idle_timeout: 15s
+                max_request_headers_kb: 8
+                common_http_protocol_options:
+                  idle_timeout: 15s
+                  max_headers_count: 100
+                  headers_with_underscores_action: REJECT_REQUEST
+                access_log:
+                  - name: envoy.access_loggers.stdout
+                    typed_config:
+                      "@type": type.googleapis.com/envoy.extensions.access_loggers.stream.v3.StdoutAccessLog
+                      log_format:
+                        json_format:
+                          time: "%START_TIME%"
+                          client: "%DOWNSTREAM_REMOTE_ADDRESS_WITHOUT_PORT%"
+                          method: "%REQ(:METHOD)%"
+                          status: "%RESPONSE_CODE%"
+                          redirect: https
+                route_config:
+                  name: redirect
+                  virtual_hosts:
+                    - name: redirect
+                      domains: ["*"]
+                      routes:
+                        # Keep the path; send the browser to the TLS port.
+                        - match: { prefix: "/" }
+                          redirect:
+                            https_redirect: true
+                            port_redirect: 8443
+                            response_code: MOVED_PERMANENTLY
+                http_filters:
+                  - name: envoy.filters.http.router
+                    typed_config:
+                      "@type": type.googleapis.com/envoy.extensions.filters.http.router.v3.Router
+                      suppress_envoy_headers: true
+
   clusters:
     - name: api
       type: STRICT_DNS

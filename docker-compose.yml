@@ -110,6 +110,10 @@ services:
     ports:
       # Local machine only by default. Set SIEM_UI_BIND=0.0.0.0 to open it up.
       - "${SIEM_UI_BIND:-127.0.0.1}:8443:8443"
+      # Plaintext HTTP, redirected straight to HTTPS above. Host port 80 so a bare
+      # http://<server> works; Docker binds the privileged port, Envoy listens on
+      # 8080 inside (no capability needed under cap_drop: ALL).
+      - "${SIEM_UI_BIND:-127.0.0.1}:80:8080"
     secrets: [ca_crt, proxy_crt, proxy_key]
     volumes:
       - ./deploy/envoy/envoy.yaml:/etc/envoy/envoy.yaml:ro
