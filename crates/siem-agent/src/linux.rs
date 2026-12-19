@@ -25,6 +25,7 @@ const IDENTIFIERS: &[&str] = &[
     "sshd-session",
     "sudo",
     "su",
+    "pkexec",
     "login",
     "useradd",
     "userdel",
@@ -33,6 +34,7 @@ const IDENTIFIERS: &[&str] = &[
     "gpasswd",
     "passwd",
     "chpasswd",
+    "crontab",
     "pvedaemon",
     "pveproxy",
 ];
@@ -93,16 +95,19 @@ pub fn interpret(entry: &Value) -> Option<AgentEvent> {
     let text = message.trim();
     let identifier = field("SYSLOG_IDENTIFIER").unwrap_or_default();
     let mut event = if field("_TRANSPORT").as_deref() == Some("kernel") {
-        firewall(text)
+        // Both reach the collector through the kernel; an AppArmor denial is not a packet.
+        apparmor(text).or_else(|| firewall(text))
     } else {
         match identifier.as_str() {
             "sshd" | "sshd-session" => crate::ssh::parse(text),
             "sudo" => crate::sudo::parse(text),
             "su" => su(text),
+            "pkexec" => pkexec(text),
             "login" => console_login(text),
             "useradd" | "userdel" | "usermod" | "groupadd" | "gpasswd" | "passwd" | "chpasswd" => {
                 account(text)
             }
+            "crontab" => crontab(text),
             "pvedaemon" | "pveproxy" => proxmox(text),
             _ => None,
         }
@@ -151,6 +156,69 @@ fn console_login(text: &str) -> Option<AgentEvent> {
         return Some(crate::ssh::login(Outcome::Success, "root", None, None, "console", ""));
     }
     None
+}
+
+/// `anna: Executing command [USER=root] [TTY=/dev/pts/0] [CWD=/home/anna] [COMMAND=/usr/bin/id]`
+/// pkexec is a common way to run a command as root; PwnKit (CVE-2021-4034) abused it.
+fn pkexec(text: &str) -> Option<AgentEvent> {
+    let (user, rest) = text.split_once(": Executing command ")?;
+    let bracket = |key: &str| rest.split_once(&format!("[{key}="))?.1.split_once(']').map(|(v, _)| v);
+    let target = bracket("USER").unwrap_or("root");
+    let command = bracket("COMMAND").unwrap_or("");
+    let mut event = AgentEvent::new(
+        Category::Authentication,
+        "pkexec_command",
+        format!("{user} ran a command as {target} with pkexec"),
+    )
+    .field("user", user)
+    .field("target_user", target)
+    .field("command", command);
+    (event.outcome, event.severity) = (Outcome::Success, Severity::Low);
+    Some(event)
+}
+
+/// `(anna) REPLACE (anna)` / `(anna) DELETE (anna)` — a scheduled job, a common way
+/// to keep a foothold. LIST and the EDIT markers are left alone as noise.
+fn crontab(text: &str) -> Option<AgentEvent> {
+    let (actor, rest) = text.strip_prefix('(')?.split_once(") ")?;
+    let (operation, target) = rest.split_once(" (")?;
+    let target = target.trim_end_matches(')');
+    let (event_type, verb, severity) = match operation {
+        "REPLACE" => ("cron_job_changed", "edited the crontab of", Severity::Medium),
+        "DELETE" => ("cron_job_removed", "removed the crontab of", Severity::Low),
+        _ => return None,
+    };
+    let mut event = AgentEvent::new(Category::System, event_type, format!("{actor} {verb} {target}"))
+        .field("user", actor)
+        .field("target_user", target)
+        .field("operation", operation);
+    event.severity = severity;
+    Some(event)
+}
+
+/// A kernel AppArmor denial:
+/// `... apparmor="DENIED" operation="open" profile="/usr/bin/man" name="/etc/shadow" comm="man" ...`
+fn apparmor(text: &str) -> Option<AgentEvent> {
+    if !text.contains(r#"apparmor="DENIED""#) {
+        return None;
+    }
+    let quoted = |key: &str| text.split_once(key)?.1.split_once('"').map(|(v, _)| v);
+    let profile = quoted(r#"profile=""#).unwrap_or("?");
+    let operation = quoted(r#"operation=""#).unwrap_or("");
+    let name = quoted(r#"name=""#).unwrap_or("");
+    let command = quoted(r#"comm=""#).unwrap_or("");
+    let mut event = AgentEvent::new(
+        Category::System,
+        "apparmor_denied",
+        format!("AppArmor blocked {profile}: {operation} {name}").trim_end().to_owned(),
+    )
+    .field("profile", profile)
+    .field("operation", operation)
+    .field("path", name)
+    .field("command", command);
+    event.action = Action::Blocked;
+    event.severity = Severity::Low;
+    Some(event)
 }
 
 /// useradd, userdel, usermod, gpasswd and passwd.
@@ -442,6 +510,28 @@ mod tests {
             }
         }
         assert_eq!(interpret(&json!({ "MESSAGE": 5 })), None);
+    }
+
+    #[test]
+    fn pkexec_crontab_apparmor() {
+        let pk = event("pkexec", "anna: Executing command [USER=root] [TTY=/dev/pts/0] [CWD=/home/anna] [COMMAND=/usr/bin/id]").unwrap();
+        assert_eq!((pk.event_type, get(&pk, "target_user")), ("pkexec_command", Some("root")));
+        assert_eq!(get(&pk, "command"), Some("/usr/bin/id"));
+
+        let cron = event("crontab", "(anna) REPLACE (anna)").unwrap();
+        assert_eq!((cron.event_type, cron.severity), ("cron_job_changed", Severity::Medium));
+        assert_eq!(get(&cron, "user"), Some("anna"));
+        assert_eq!(event("crontab", "(root) LIST (root)"), None);
+        assert_eq!(event("crontab", "(root) DELETE (root)").unwrap().event_type, "cron_job_removed");
+
+        let denied = interpret(&json!({
+            "MESSAGE": r#"audit: type=1400 audit(1734000000.1:9): apparmor="DENIED" operation="open" profile="/usr/bin/man" name="/etc/shadow" pid=123 comm="man" requested_mask="r" denied_mask="r""#,
+            "_TRANSPORT": "kernel"
+        }))
+        .unwrap();
+        assert_eq!((denied.event_type, denied.action), ("apparmor_denied", Action::Blocked));
+        assert_eq!((get(&denied, "profile"), get(&denied, "path")), (Some("/usr/bin/man"), Some("/etc/shadow")));
+        assert_eq!(get(&denied, "command"), Some("man"));
     }
 
     #[test]
