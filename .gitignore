@@ -30,6 +30,10 @@ node_modules/
 !**/tests/samples/*.log
 /spool/
 
+# --- Prebuilt macOS agent (built on a Mac by scripts/build-macos-agent.sh) ---
+# The binary is bundled into the macOS installer at image build time, not committed.
+/deploy/agents/*/siem-agent
+
 # --- Editor / OS ---
 .DS_Store
 Thumbs.db

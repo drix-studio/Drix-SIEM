@@ -18,6 +18,7 @@ import { useRequest } from '@/lib/use-request'
 
 const KINDS = {
   linux: 'Linux',
+  macos: 'macOS',
   windows: 'Windows',
   unifi: 'UniFi gateway',
 } as const
@@ -32,7 +33,9 @@ export function AddDevice({ open, onOpenChange }: { open: boolean; onOpenChange:
   if (open && !query) setQuery(new URLSearchParams())
   if (!open && query) setQuery(null)
   const { data, error } = useRequest(api.agentInfo, query)
-  const [kind, setKind] = useState<Kind>(() => (/Windows/.test(navigator.userAgent) ? 'windows' : 'linux'))
+  const [kind, setKind] = useState<Kind>(() =>
+    /Windows/.test(navigator.userAgent) ? 'windows' : /Mac/.test(navigator.userAgent) ? 'macos' : 'linux',
+  )
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogContent className="max-h-[90svh] overflow-y-auto sm:max-w-xl">
@@ -89,9 +92,18 @@ function Steps({ kind, info }: { kind: Kind; info: AgentInfo }) {
   }
   const system = kind
   if (!info.systems.includes(system)) {
-    return <ErrorState message="This installation has no agent for that system. Rebuild with ./start.sh update." />
+    const message =
+      system === 'macos'
+        ? 'No macOS agent is bundled yet. On a Mac, run scripts/build-macos-agent.sh, then rebuild with ./start.sh update.'
+        : 'This installation has no agent for that system. Rebuild with ./start.sh update.'
+    return <ErrorState message={message} />
   }
-  const file = system === 'linux' ? 'install-drix-agent.sh' : 'drix-agent-windows.zip'
+  const file =
+    system === 'linux'
+      ? 'install-drix-agent.sh'
+      : system === 'macos'
+        ? 'install-drix-agent-macos.sh'
+        : 'drix-agent-windows.zip'
   return (
     <Instructions>
       {chooser}
@@ -107,7 +119,7 @@ function Steps({ kind, info }: { kind: Kind; info: AgentInfo }) {
       </label>
       <Step n={1}>
         <span className="flex flex-wrap items-center justify-between gap-2">
-          {system === 'linux' ? 'Download the installer.' : 'Download the agent.'} It contains everything, including this SIEM’s
+          {system === 'windows' ? 'Download the agent.' : 'Download the installer.'} It contains everything, including this SIEM’s
           certificate.
           <Button
             size="sm"
@@ -119,25 +131,39 @@ function Steps({ kind, info }: { kind: Kind; info: AgentInfo }) {
           </Button>
         </span>
       </Step>
-      {system === 'linux' ? (
+      {system === 'linux' && (
         <>
           <Step n={2}>
             Copy it to the server, for example with <code className="font-mono">scp {file} user@server:</code>, and run it as root:
             <Command text={`sudo sh ${file}`} />
-            Works on Debian, Ubuntu, Proxmox and Raspberry Pi OS with systemd, on x86_64 and ARM. It reads logins, sudo, new users, Proxmox
-            logins and VM changes, firewall drops, installed packages and open ports.
+            Works on Debian, Ubuntu, Proxmox and Raspberry Pi OS with systemd, on x86_64 and ARM. It reads logins, sudo, pkexec, new users,
+            cron and AppArmor changes, Proxmox logins and VM changes, firewall drops, installed packages and open ports.
           </Step>
           <Step n={3}>
             To remove it: <code className="font-mono">sudo sh {file} --uninstall</code>
           </Step>
         </>
-      ) : (
+      )}
+      {system === 'macos' && (
+        <>
+          <Step n={2}>
+            On the Mac, open Terminal in the folder with the download and run it — no admin needed:
+            <Command text={`sh ${file}`} />
+            A universal build for Apple Silicon and Intel. It reads screen locks, logins (including remote/SSH), sudo, permission prompts and
+            XProtect malware scans, and open ports. It starts automatically when you log in.
+          </Step>
+          <Step n={3}>
+            To remove it: <code className="font-mono">sh {file} --uninstall</code>
+          </Step>
+        </>
+      )}
+      {system === 'windows' && (
         <>
           <Step n={2}>
             On the Windows computer, unpack the zip file, open PowerShell as administrator in the unpacked folder and run:
             <Command text="powershell -ExecutionPolicy Bypass -File .\install-drix-agent.ps1" />
-            It reads logins, lockouts, account and group changes, cleared logs, new services and tasks, Microsoft Defender and suspicious
-            PowerShell, and open ports. It starts with Windows.
+            It reads logins, run-as logons, lockouts, account and group changes, cleared logs, new/changed services and scheduled tasks,
+            Microsoft Defender and suspicious PowerShell, and open ports. It starts with Windows.
           </Step>
           <Step n={3}>
             To remove it, run the same command with <code className="font-mono">-Uninstall</code> at the end.
@@ -152,7 +178,7 @@ function Steps({ kind, info }: { kind: Kind; info: AgentInfo }) {
   )
 }
 
-async function downloadInstaller(system: 'linux' | 'windows', server: string, name: string, file: string) {
+async function downloadInstaller(system: 'linux' | 'macos' | 'windows', server: string, name: string, file: string) {
   try {
     const response = await fetch(api.installerUrl(system, server, name), { credentials: 'include' })
     if (!response.ok) {

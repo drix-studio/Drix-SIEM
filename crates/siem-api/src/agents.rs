@@ -2,9 +2,10 @@
 //! for each processor, the CA to check the collector with, and the collector's
 //! address. Nothing has to be downloaded on the computer being set up.
 //!
-//! Linux gets one shell script with the agent inside. Windows gets a zip file with a
-//! small script beside the .exe: PowerShell takes minutes to read a script with
-//! megabytes of data in it.
+//! Linux and macOS each get one shell script with the agent inside. Windows gets a
+//! zip file with a small script beside the .exe: PowerShell takes minutes to read a
+//! script with megabytes of data in it. The macOS binary is only present when it was
+//! built on a Mac (see scripts/build-macos-agent.sh), so macOS is offered only then.
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -28,6 +29,7 @@ use crate::error::ApiError;
 use crate::perm::Permission;
 
 const LINUX: &str = include_str!("installers/linux.sh");
+const MACOS: &str = include_str!("installers/macos.sh");
 const WINDOWS: &str = include_str!("installers/windows.ps1");
 /// Names in the collector's certificate that only work inside Docker.
 const INTERNAL_NAMES: &[&str] = &["collector"];
@@ -35,7 +37,9 @@ const INTERNAL_NAMES: &[&str] = &["collector"];
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AgentsConfig {
-    /// Built agents: linux-x86_64/siem-agent, linux-aarch64/siem-agent, windows-x86_64/siem-agent.exe.
+    /// Built agents: linux-x86_64/siem-agent, linux-aarch64/siem-agent,
+    /// windows-x86_64/siem-agent.exe, and optionally macos/siem-agent (a universal
+    /// binary added on a Mac by scripts/build-macos-agent.sh).
     pub dir: PathBuf,
     /// The CA the agent checks the collector against.
     pub ca_file: PathBuf,
@@ -73,7 +77,7 @@ pub struct Info {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Request {
-    /// `linux` or `windows`.
+    /// `linux`, `macos` or `windows`.
     system: String,
     /// One of `Info::servers`.
     server: String,
@@ -92,6 +96,11 @@ pub async fn info(State(state): State<Arc<AppState>>, user: CurrentUser) -> Resu
         || config.dir.join("linux-aarch64/siem-agent").exists()
     {
         systems.push("linux");
+    }
+    // macOS binaries cannot be built in the Linux image; they are added by
+    // scripts/build-macos-agent.sh on a Mac, so advertise macOS only when present.
+    if config.dir.join("macos/siem-agent").exists() {
+        systems.push("macos");
     }
     if config.dir.join("windows-x86_64/siem-agent.exe").exists() {
         systems.push("windows");
@@ -125,9 +134,17 @@ pub async fn installer(
     }
     let (template, file_name, content_type) = match request.system.as_str() {
         "linux" => (LINUX, "install-drix-agent.sh", "text/x-shellscript; charset=utf-8"),
+        "macos" => (MACOS, "install-drix-agent-macos.sh", "text/x-shellscript; charset=utf-8"),
         "windows" => (WINDOWS, "drix-agent-windows.zip", "application/zip"),
-        _ => return Err(ApiError::BadRequest("system must be linux or windows".to_owned())),
+        _ => return Err(ApiError::BadRequest("system must be linux, macos or windows".to_owned())),
     };
+    // The macOS binary is optional (it has to be built on a Mac); without it the
+    // script would have an empty payload, so refuse rather than hand one out.
+    if request.system == "macos" && !config.dir.join("macos/siem-agent").exists() {
+        return Err(ApiError::BadRequest(
+            "no macOS agent is available; build it on a Mac with scripts/build-macos-agent.sh".to_owned(),
+        ));
+    }
     // Sign a per-device certificate and record it; the installer bundles it, and the
     // agent presents it so the collector knows the device is enrolled.
     let device = crate::signing::issue(&config.agent_ca_cert, &config.agent_ca_key, name)
@@ -331,6 +348,7 @@ async fn pack(dir: PathBuf) -> Result<Vec<(&'static str, Payload)>, ApiError> {
         for (name, path) in [
             ("X86_64", "linux-x86_64/siem-agent"),
             ("AARCH64", "linux-aarch64/siem-agent"),
+            ("MACOS", "macos/siem-agent"),
             ("WINDOWS", "windows-x86_64/siem-agent.exe"),
         ] {
             let Ok(bytes) = std::fs::read(dir.join(path)) else { continue };

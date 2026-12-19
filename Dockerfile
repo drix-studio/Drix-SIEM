@@ -75,5 +75,9 @@ FROM base AS api
 COPY --from=rust /out/siem-api /usr/local/bin/
 COPY --from=web /build/dist /srv/web
 COPY --from=agents / /srv/agents
+# Optional macOS agent, built on a Mac by scripts/build-macos-agent.sh into
+# deploy/agents/macos/. The directory always exists (a .gitkeep placeholder), so this
+# merges in macos/siem-agent when present and copies nothing useful otherwise.
+COPY deploy/agents/ /srv/agents/
 ENTRYPOINT ["siem-api"]
 CMD ["run"]

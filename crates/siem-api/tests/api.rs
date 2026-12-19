@@ -489,6 +489,7 @@ async fn installers_contain_the_agent_the_ca_and_a_certified_address() {
     for (path, content) in [
         ("linux-x86_64/siem-agent", "agent for x86"),
         ("linux-aarch64/siem-agent", "agent for arm"),
+        ("macos/siem-agent", "agent for mac"),
         ("windows-x86_64/siem-agent.exe", "agent for windows"),
     ] {
         let path = dir.path().join(path);
@@ -525,12 +526,25 @@ async fn installers_contain_the_agent_the_ca_and_a_certified_address() {
 
     let info = body(api.get("/api/agent", &cookie).await).await;
     assert_eq!(info["servers"], json!(["siem.lab", "192.168.1.20"]), "Docker-only names are left out");
-    assert_eq!(info["systems"], json!(["linux", "windows"]));
+    assert_eq!(info["systems"], json!(["linux", "macos", "windows"]));
 
     let bad = api.get("/api/agent/installer?system=linux&server=evil.example&name=x", &cookie).await;
     assert_eq!(bad.status(), StatusCode::BAD_REQUEST, "only names from the certificate");
-    let bad = api.get("/api/agent/installer?system=macos&server=siem.lab&name=x", &cookie).await;
-    assert_eq!(bad.status(), StatusCode::BAD_REQUEST);
+
+    // macOS is offered (its binary is present) and carries the universal payload.
+    let mac = api.get("/api/agent/installer?system=macos&server=siem.lab&name=mac-1", &cookie).await;
+    assert_eq!(mac.status(), StatusCode::OK);
+    assert!(
+        mac.headers()[header::CONTENT_DISPOSITION]
+            .to_str()
+            .unwrap()
+            .contains("install-drix-agent-macos.sh")
+    );
+    let mac_script =
+        String::from_utf8(mac.into_body().collect().await.unwrap().to_bytes().to_vec()).unwrap();
+    let mac_sha: String = sha2::Sha256::digest(b"agent for mac").iter().map(|b| format!("{b:02x}")).collect();
+    assert!(mac_script.contains("SERVER='siem.lab:6514'"));
+    assert!(mac_script.contains(&mac_sha) && !mac_script.contains("{{"));
 
     let response = api.get("/api/agent/installer?system=linux&server=siem.lab&name=web-01", &cookie).await;
     assert_eq!(response.status(), StatusCode::OK);
@@ -584,12 +598,16 @@ async fn installers_contain_the_agent_the_ca_and_a_certified_address() {
     }
     assert!(names.contains(&"drix-agent.crt".to_owned()) && names.contains(&"drix-agent.key".to_owned()));
 
-    // Two installers downloaded -> two certificates issued and recorded.
+    // Three installers downloaded (Linux, macOS, Windows) -> three certificates.
     let log = api.store.audit_entries(AuditFilter::newest(10)).await.unwrap();
-    assert_eq!(log.iter().filter(|e| e.action == "agent.enroll").count(), 2);
+    assert_eq!(log.iter().filter(|e| e.action == "agent.enroll").count(), 3);
     let certs = api.store.agent_certs().await.unwrap();
-    assert_eq!(certs.len(), 2);
-    assert!(certs.iter().any(|c| c.name == "web-01") && certs.iter().any(|c| c.name == "pc-7"));
+    assert_eq!(certs.len(), 3);
+    assert!(
+        certs.iter().any(|c| c.name == "web-01")
+            && certs.iter().any(|c| c.name == "mac-1")
+            && certs.iter().any(|c| c.name == "pc-7")
+    );
 
     // Revoking one writes it to the revocation file the collector reads.
     let serial = certs.iter().find(|c| c.name == "web-01").unwrap().serial.clone();

@@ -60,17 +60,25 @@ Everything in the menu is also a command:
 
 ## Adding servers and computers
 
-Open **Devices → Add a device** in the web page. For Linux and Windows it makes an
-installer with everything inside: the agent, this SIEM's certificate and its address.
-Nothing else has to be downloaded on the computer you set up. Linux gets one script;
-Windows gets a zip file with the agent and a small script, which checks the agent's
-SHA-256 before installing it.
+Open **Devices → Add a device** in the web page. For Linux, macOS and Windows it makes
+an installer with everything inside: the agent, this SIEM's certificate and its address.
+Nothing else has to be downloaded on the computer you set up. Linux and macOS get one
+script each; Windows gets a zip file with the agent and a small script. Each checks the
+agent's SHA-256 before installing it.
 
 | System | Install | Remove |
 |---|---|---|
 | Linux (Debian, Ubuntu, Proxmox, Raspberry Pi OS; systemd, x86_64 or ARM) | `sudo sh install-drix-agent.sh` | `sudo sh install-drix-agent.sh --uninstall` |
+| macOS (Apple Silicon or Intel), downloaded | `sh install-drix-agent-macos.sh` | `sh install-drix-agent-macos.sh --uninstall` |
 | Windows 10/11, Server 2016+ | unpack `drix-agent-windows.zip`, then as administrator in that folder: `powershell -ExecutionPolicy Bypass -File .\install-drix-agent.ps1` | the same with `-Uninstall` |
-| This Mac | `./start.sh mac-logs on` | `./start.sh mac-logs off` |
+| This Mac, from source (for development) | `./start.sh mac-logs on` | `./start.sh mac-logs off` |
+
+The macOS download needs one extra step: unlike Linux and Windows, an Apple binary
+cannot be built inside the Linux container. On a Mac with Rust, run
+`scripts/build-macos-agent.sh` once (it writes a universal Apple Silicon + Intel binary
+to `deploy/agents/macos/`), then rebuild with `./start.sh update`. The macOS option then
+appears on **Add a device**. If the SIEM runs on another machine, copy that binary into
+the same path there before rebuilding.
 
 What the agent (`crates/siem-agent`) reports:
 

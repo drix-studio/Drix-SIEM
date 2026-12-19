@@ -1,0 +1,2 @@
+# Keeps this directory in git so the Docker build can COPY it even when no
+# macOS agent has been built. scripts/build-macos-agent.sh writes macos/siem-agent here.
