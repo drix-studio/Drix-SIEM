@@ -187,8 +187,16 @@ export default function AttackMapPage() {
                   </div>
                 )}
                 {noData && (
-                  <div className="absolute inset-0 grid place-items-center text-center text-sm text-muted-foreground">
-                    No located sources in this period.
+                  <div className="absolute inset-0 grid place-items-center p-6 text-center">
+                    <div className="max-w-xs">
+                      <GlobeIcon className="mx-auto mb-3 size-7 text-muted-foreground/60" aria-hidden />
+                      <div className="text-sm font-medium text-foreground">No public sources in this window</div>
+                      <p className="mt-1.5 text-[12.5px] leading-relaxed text-muted-foreground">
+                        The map only places addresses on the public internet. Traffic from inside the network
+                        (private and link-local addresses) has no location, so it isn't shown. Try a longer time
+                        range to see external sources.
+                      </p>
+                    </div>
                   </div>
                 )}
               </div>
