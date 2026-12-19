@@ -109,6 +109,10 @@ export default function EventsPage() {
                   selected={selected?.event_id}
                   onOpen={setSelected}
                   groupBy={eventDay}
+                  virtualize
+                  onEndReached={() => {
+                    if (older.hasMore && !older.busy && !older.error && !loading) older.load()
+                  }}
                 />
               )}
               {first.data && events.length === 0 && filters.range === 'custom' && toUrl(filters) === toUrl(timeOnly(filters)) ? (
