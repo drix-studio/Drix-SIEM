@@ -174,8 +174,12 @@ function VirtualBody<T extends object>(props: {
   const virtual = virtualizer.getVirtualItems()
   const firstItem = virtual[0]
   const lastItem = virtual[virtual.length - 1]
-  const padTop = firstItem ? firstItem.start : 0
-  const padBottom = lastItem ? virtualizer.getTotalSize() - lastItem.end : 0
+  // start/end are measured from the top of the page (they include scrollMargin), but
+  // the spacers sit inside the body, which already begins at scrollMargin. Subtract
+  // it, or the whole table is pushed down by its own distance from the top.
+  const margin = virtualizer.options.scrollMargin
+  const padTop = firstItem ? firstItem.start - margin : 0
+  const padBottom = lastItem ? virtualizer.getTotalSize() - (lastItem.end - margin) : 0
 
   // Load the next page as the end approaches, not only at the very bottom.
   const lastIndex = lastItem ? lastItem.index : 0
