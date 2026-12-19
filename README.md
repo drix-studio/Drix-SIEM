@@ -198,6 +198,12 @@ written as its own table and still produces ordinary, growing alerts:
   of command-and-control malware. Give `group_by = ["host", "dst_ip"]`, `min_hits`,
   `min_interval`/`max_interval`, and `max_jitter` (how regular the gaps must be, as
   stddev ÷ mean). Exposes `{beacon_interval}` and `{beacon_jitter}` for the summary.
+- **`[[sequence]]`** — fires when, for the same `join` key within the window, at least
+  `first_min` events matching `first` are followed by an event matching `then` — such
+  as many failed logins and then a success from one address (`{attempts}` in the summary).
+
+See `deploy/rules/*.toml` for working examples (`new-country-login`, `c2-beacon`,
+`brute-force-success`) and `crates/siem-detect/src/rules.rs` for the full format.
 
 ## Countries and blocklists
 

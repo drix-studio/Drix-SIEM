@@ -44,6 +44,9 @@ struct RuleFile {
     /// Fires on connections that repeat at a regular interval (a C2 beacon).
     #[serde(default)]
     beacon: Vec<RawBeacon>,
+    /// Fires when one kind of event is followed by another for the same key.
+    #[serde(default)]
+    sequence: Vec<RawSequence>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -217,6 +220,62 @@ impl RawBeacon {
             window: self.window,
             condition: self.condition,
             group_by: self.group_by,
+            having,
+            values,
+            summary: self.summary,
+            mitre: self.mitre,
+            match_on: None,
+            enabled: self.enabled,
+        })
+    }
+}
+
+/// Fires when, within the window and for the same `join` key, at least `first_min`
+/// events matching `first` are followed by an event matching `then` — for example
+/// many failed logins and then a success from one address.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawSequence {
+    id: String,
+    name: String,
+    severity: String,
+    description: String,
+    window: String,
+    join: Vec<String>,
+    first: String,
+    first_min: u64,
+    then: String,
+    summary: String,
+    #[serde(default)]
+    mitre: Vec<String>,
+    #[serde(default = "yes")]
+    enabled: bool,
+}
+
+impl RawSequence {
+    fn into_raw(self) -> anyhow::Result<RawRule> {
+        check_fragment(&self.first, "first")?;
+        check_fragment(&self.then, "then")?;
+        ensure!(self.first_min >= 1, "first_min must be at least 1");
+        let _ = group_exprs(&self.join)?;
+        let (first, then) = (&self.first, &self.then);
+        let condition = format!("(({first})) OR (({then}))");
+        let values =
+            BTreeMap::from([("attempts".to_owned(), format!("countIf({first})"))]);
+        // The `then` must come after the first `first`: a real sequence, not a success
+        // that merely happened to share the window with unrelated failures.
+        let having = format!(
+            "attempts >= {} AND countIf({then}) >= 1 AND minIf(timestamp, {then}) > minIf(timestamp, {first})",
+            self.first_min,
+        );
+        Ok(RawRule {
+            id: self.id,
+            name: self.name,
+            severity: self.severity,
+            description: self.description,
+            window: self.window,
+            condition,
+            group_by: self.join,
             having,
             values,
             summary: self.summary,
@@ -560,6 +619,14 @@ pub fn parse(text: &str) -> anyhow::Result<Vec<Rule>> {
         let rule = raw.into_raw().and_then(Rule::from_raw).with_context(|| format!("beacon rule {id}"))?;
         rules.push(rule);
     }
+    for raw in file.sequence {
+        if !raw.enabled {
+            continue;
+        }
+        let id = raw.id.clone();
+        let rule = raw.into_raw().and_then(Rule::from_raw).with_context(|| format!("sequence rule {id}"))?;
+        rules.push(rule);
+    }
     Ok(rules)
 }
 
@@ -668,6 +735,21 @@ mod tests {
         assert!(q.contains("arrayDifference(arraySort(groupArray(toUnixTimestamp(timestamp))))"), "{q}");
         assert!(q.contains("hits >= 8") && q.contains("beacon_interval >= 20") && q.contains("beacon_interval <= 3600"));
         assert!(q.contains("beacon_jitter <= 0.12"), "{q}");
+    }
+
+    #[test]
+    fn sequence_requires_order() {
+        let rule = parse(
+            "[[sequence]]\nid = \"bfs\"\nname = \"x\"\nseverity = \"critical\"\ndescription = \"x\"\n\
+             window = \"15m\"\njoin = [\"src_ip\"]\nfirst = \"outcome = 'failure'\"\nfirst_min = 8\n\
+             then = \"outcome = 'success'\"\nsummary = \"{src_ip} after {attempts}\"",
+        )
+        .unwrap()
+        .remove(0);
+        let q = rule.query();
+        assert!(q.contains("countIf(outcome = 'success') >= 1"), "{q}");
+        assert!(q.contains("minIf(timestamp, outcome = 'success') > minIf(timestamp, outcome = 'failure')"), "{q}");
+        assert!(q.contains("(countIf(outcome = 'failure')) AS attempts"), "{q}");
     }
 
     #[test]
