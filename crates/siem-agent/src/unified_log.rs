@@ -24,6 +24,9 @@ const PREDICATE: &str = r#"
  OR (process == "authd" AND eventMessage BEGINSWITH "Failed to authorize right")
  OR (process == "authd" AND eventMessage CONTAINS " authenticated as user ")
  OR (process == "sudo" AND eventMessage CONTAINS "COMMAND=")
+ OR (process == "sshd" AND (eventMessage BEGINSWITH "Accepted "
+                            OR eventMessage BEGINSWITH "Failed "
+                            OR eventMessage BEGINSWITH "Invalid user "))
  OR (process == "tccd" AND eventMessage BEGINSWITH "AUTHREQ_PROMPTING")
  OR (process BEGINSWITH "XProtect" AND (eventMessage CONTAINS "Status: "
                                         OR eventMessage BEGINSWITH "Finished system scan"))
@@ -77,6 +80,7 @@ fn interpret(entry: &Entry, user: &str) -> Option<AgentEvent> {
         "loginwindow" => screen(text, user),
         "authd" => authorization(text),
         "sudo" => crate::sudo::parse(text),
+        "sshd" | "sshd-session" => crate::ssh::parse(text),
         "tccd" => privacy_prompt(text, user),
         name if name.starts_with("XProtect") => malware_scan(text),
         _ => None,
@@ -267,6 +271,16 @@ mod tests {
         assert_eq!(scan("Success"), None);
         assert_eq!(scan("ThreatDetected").unwrap().severity, Severity::Critical);
         assert_eq!(scan("PluginCanceled").unwrap().severity, Severity::Info);
+    }
+
+    #[test]
+    fn remote_login() {
+        let ok = event("sshd", "Accepted publickey for anna from 10.0.0.9 port 51234 ssh2: ED25519 SHA256:x")
+            .unwrap();
+        assert_eq!((ok.event_type, ok.process.as_str()), ("login_succeeded", "sshd"));
+        assert_eq!(get(&ok, "src_ip"), Some("10.0.0.9"));
+        let failed = event("sshd", "Failed password for root from 203.0.113.9 port 22 ssh2").unwrap();
+        assert_eq!((failed.event_type, failed.outcome), ("login_failed", Outcome::Failure));
     }
 
     #[test]

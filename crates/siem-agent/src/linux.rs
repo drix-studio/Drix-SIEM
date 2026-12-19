@@ -96,7 +96,7 @@ pub fn interpret(entry: &Value) -> Option<AgentEvent> {
         firewall(text)
     } else {
         match identifier.as_str() {
-            "sshd" | "sshd-session" => ssh(text),
+            "sshd" | "sshd-session" => crate::ssh::parse(text),
             "sudo" => crate::sudo::parse(text),
             "su" => su(text),
             "login" => console_login(text),
@@ -117,78 +117,6 @@ pub fn interpret(entry: &Value) -> Option<AgentEvent> {
         event.time = time;
     }
     Some(event.field("original", text))
-}
-
-/// `Failed password for root from 1.2.3.4 port 22 ssh2`
-/// `Failed password for invalid user bob from 1.2.3.4 port 22 ssh2`
-/// `Invalid user bob from 1.2.3.4 port 22`
-/// `Accepted publickey for anna from 1.2.3.4 port 50000 ssh2: ED25519 SHA256:...`
-fn ssh(text: &str) -> Option<AgentEvent> {
-    let (outcome, rest) = if let Some(rest) = text.strip_prefix("Accepted ") {
-        (Outcome::Success, rest)
-    } else if let Some(rest) = text.strip_prefix("Failed password for ") {
-        // "invalid user" attempts were already reported by the "Invalid user" line
-        // that starts the connection; counting them again would double every attempt.
-        if rest.starts_with("invalid user ") {
-            return None;
-        }
-        (Outcome::Failure, rest)
-    } else if let Some(rest) = text.strip_prefix("Invalid user ") {
-        let (user, from) = rest.split_once(" from ")?;
-        let (ip, port) = address_port(from)?;
-        return Some(login(Outcome::Failure, user, Some(ip), port, "ssh", "an unknown user name"));
-    } else {
-        return None;
-    };
-    let (method, rest) = match outcome {
-        Outcome::Success => rest.split_once(" for ")?,
-        _ => ("password", rest),
-    };
-    let (user, from) = rest.split_once(" from ")?;
-    let (ip, port) = address_port(from)?;
-    let mut event = login(outcome, user, Some(ip), port, "ssh", "");
-    event = event.field("auth_method", method);
-    Some(event)
-}
-
-/// `1.2.3.4 port 22 ssh2` -> (1.2.3.4, 22)
-fn address_port(text: &str) -> Option<(IpAddr, Option<u16>)> {
-    let mut words = text.split_whitespace();
-    let ip = words.next()?.parse::<IpAddr>().ok()?.to_canonical();
-    let port = match (words.next(), words.next()) {
-        (Some("port"), Some(port)) => port.parse().ok(),
-        _ => None,
-    };
-    Some((ip, port))
-}
-
-fn login(
-    outcome: Outcome,
-    user: &str,
-    ip: Option<IpAddr>,
-    port: Option<u16>,
-    method: &str,
-    why: &str,
-) -> AgentEvent {
-    let from = ip.map(|ip| format!(" from {ip}")).unwrap_or_default();
-    let (event_type, message) = match outcome {
-        Outcome::Success => ("login_succeeded", format!("{user} logged in with {method}{from}")),
-        _ if why.is_empty() => ("login_failed", format!("Failed {method} login as {user}{from}")),
-        _ => ("login_failed", format!("Failed {method} login as {user}{from}: {why}")),
-    };
-    let mut event = AgentEvent::new(Category::Authentication, event_type, message)
-        .field("user", user)
-        .field("method", method)
-        .field("reason", why);
-    if let Some(ip) = ip {
-        event = event.field("src_ip", ip);
-    }
-    if let Some(port) = port {
-        event = event.field("src_port", port);
-    }
-    event.outcome = outcome;
-    event.severity = if outcome == Outcome::Failure { Severity::Low } else { Severity::Info };
-    event
 }
 
 /// `FAILED SU (to root) anna on pts/0` and `(to root) anna on pts/0`
@@ -217,10 +145,10 @@ fn su(text: &str) -> Option<AgentEvent> {
 fn console_login(text: &str) -> Option<AgentEvent> {
     if text.starts_with("FAILED LOGIN") {
         let user = text.split_once(" FOR '")?.1.split_once('\'')?.0;
-        return Some(login(Outcome::Failure, user, None, None, "console", ""));
+        return Some(crate::ssh::login(Outcome::Failure, user, None, None, "console", ""));
     }
     if text.starts_with("ROOT LOGIN") {
-        return Some(login(Outcome::Success, "root", None, None, "console", ""));
+        return Some(crate::ssh::login(Outcome::Success, "root", None, None, "console", ""));
     }
     None
 }
@@ -288,11 +216,11 @@ fn proxmox(text: &str) -> Option<AgentEvent> {
         };
         let user = value("user=").unwrap_or("?");
         let ip = value("rhost=").and_then(|ip| ip.parse::<IpAddr>().ok()).map(|ip| ip.to_canonical());
-        return Some(login(Outcome::Failure, user, ip, None, "Proxmox web", ""));
+        return Some(crate::ssh::login(Outcome::Failure, user, ip, None, "Proxmox web", ""));
     }
     if text.contains(" successful auth for user '") {
         let user = text.split_once("successful auth for user '")?.1.split_once('\'')?.0;
-        return Some(login(Outcome::Success, user, None, None, "Proxmox web", ""));
+        return Some(crate::ssh::login(Outcome::Success, user, None, None, "Proxmox web", ""));
     }
     let (actor, rest) = text.strip_prefix('<')?.split_once("> starting task UPID:")?;
     // node:pid:pstart:starttime:type:id:user:

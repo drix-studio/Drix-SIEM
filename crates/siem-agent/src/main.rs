@@ -1,10 +1,11 @@
 //! Sends security events from this computer to the SIEM.
 //!
-//! * macOS: screen locks, failed logins, sudo, permission requests, XProtect.
 //! * Linux: SSH, sudo, su, console logins, new users and groups, password changes,
 //!   Proxmox logins and VM tasks, firewall drops, installed packages.
 //! * Windows: logons, lockouts, account and group changes, cleared logs, new
 //!   services and tasks, Defender, suspicious PowerShell.
+//! * macOS: screen locks, failed logins, remote logins (SSH), sudo, permission
+//!   requests, XProtect.
 //! * Everywhere: network connections and open ports, and a heartbeat.
 //!
 //! It only reads. Events go to the collector over TLS 1.3 with post-quantum key
@@ -14,6 +15,7 @@ mod connections;
 mod event;
 mod linux;
 mod queue;
+mod ssh;
 mod sudo;
 mod tail;
 mod transport;

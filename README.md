@@ -84,8 +84,8 @@ What the agent (`crates/siem-agent`) reports:
   a mark for administrators), cleared logs, new services and scheduled tasks, audit
   policy changes, Microsoft Defender findings and real-time protection being turned off,
   and PowerShell scripts that look like attack tools.
-- **macOS**, from the unified log: screen locks and wrong passwords, `sudo`, admin rights,
-  apps asking for the camera or microphone, and XProtect.
+- **macOS**, from the unified log: screen locks and wrong passwords, remote logins over SSH,
+  `sudo`, admin rights, apps asking for the camera or microphone, and XProtect.
 - **Everywhere:** which programs connect to which addresses, which ports are open, and
   a sign of life every 15 minutes.
 
