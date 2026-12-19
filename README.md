@@ -77,8 +77,9 @@ The macOS download needs one extra step: unlike Linux and Windows, an Apple bina
 cannot be built inside the Linux container. On a Mac with Rust, run
 `scripts/build-macos-agent.sh` once (it writes a universal Apple Silicon + Intel binary
 to `deploy/agents/macos/`), then rebuild with `./start.sh update`. The macOS option then
-appears on **Add a device**. If the SIEM runs on another machine, copy that binary into
-the same path there before rebuilding.
+appears on **Add a device**. That binary is committed to the repository, so a server that
+pulls the repo and rebuilds gets it automatically; build it again on a Mac and commit
+whenever the agent code changes.
 
 What the agent (`crates/siem-agent`) reports:
 

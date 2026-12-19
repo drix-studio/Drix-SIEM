@@ -7,8 +7,8 @@
 # Run this on a Mac (with Rust) once, then rebuild the SIEM with ./start.sh update.
 # macOS binaries cannot be built inside the Linux Docker image the way the Linux and
 # Windows agents are, so this one extra step is only needed for the macOS download.
-# If the SIEM runs on another machine, copy deploy/agents/macos/siem-agent there into
-# the same path before rebuilding.
+# The binary it writes is committed to the repo, so pushing it and rebuilding on the
+# server deploys it; run this again and commit whenever the agent code changes.
 set -eu
 cd "$(dirname "$0")/.."
 
