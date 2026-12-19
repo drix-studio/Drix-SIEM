@@ -194,6 +194,10 @@ written as its own table and still produces ordinary, growing alerts:
 - **`[[firstseen]]`** — fires when a group appears that was not seen in a longer
   `baseline`. For example `group_by = ["host", "src_country"]`, `baseline = "21d"`:
   the first successful login to a host from a country it was never reached from before.
+- **`[[beacon]]`** — fires on connections that repeat on a steady clock, the signature
+  of command-and-control malware. Give `group_by = ["host", "dst_ip"]`, `min_hits`,
+  `min_interval`/`max_interval`, and `max_jitter` (how regular the gaps must be, as
+  stddev ÷ mean). Exposes `{beacon_interval}` and `{beacon_jitter}` for the summary.
 
 ## Countries and blocklists
 

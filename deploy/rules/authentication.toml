@@ -116,6 +116,25 @@ group_by = ["user", "src_ip"]
 values = { country = "any(dictGetOrDefault('siem.geo', 'country', tuple(assumeNotNull(src_ip)), ''))" }
 summary = "{user} logged in from {country} ({src_ip}) for the first time in 30 days"
 mitre = ["T1078"]
+
+# --- Sequence: a run of failures followed by a success from the same address. ---
+[[sequence]]
+id = "brute-force-success"
+name = "Login guessed right after many failures"
+severity = "critical"
+description = """
+One address failed to log in many times and then succeeded: a password guess that
+worked, or a stuffing attack that found a valid password. Treat the account as
+compromised: reset its password, end its sessions, and check what the address did
+after it got in. Block the address if it is not yours."""
+window = "15m"
+join = ["src_ip"]
+first = "event_category = 'authentication' AND outcome = 'failure'"
+first_min = 8
+then = "event_category = 'authentication' AND outcome = 'success'"
+summary = "{src_ip} logged in after {attempts} failed attempts in {window}"
+mitre = ["T1110.001", "T1078"]
+
 # --- First seen: a successful login from a country never seen for that host. ---
 [[firstseen]]
 id = "new-country-login"

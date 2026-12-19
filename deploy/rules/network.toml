@@ -114,3 +114,23 @@ where = "has(tags, 'agent_format_on_plain_syslog')"
 values = { hosts = "uniqExact(host)" }
 summary = "Forged agent events arrived over plain syslog: {hits} lines claiming {hosts} host(s)"
 mitre = ["T1565.001", "T1562.006"]
+
+# --- Beacon: outbound connections that repeat on a steady clock (C2 heartbeat). ---
+[[beacon]]
+id = "c2-beacon"
+name = "Possible command-and-control beacon"
+severity = "high"
+description = """
+A host opened connections to the same address at a steady interval with little
+variation: the heartbeat of many malware families calling home. Could also be
+software that polls on a timer. Check what program on the host is connecting, and
+whether the address is known-good. Needs agents reporting connections."""
+window = "2h"
+where = "event_type = 'connection_opened' AND dst_ip IS NOT NULL"
+group_by = ["host", "dst_ip"]
+min_hits = 8
+min_interval = "20s"
+max_interval = "1h"
+max_jitter = 0.12
+summary = "{host} beaconed to {dst_ip} {hits} times, about every {beacon_interval}s (jitter {beacon_jitter})"
+mitre = ["T1071.001"]

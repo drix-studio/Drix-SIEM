@@ -41,6 +41,9 @@ struct RuleFile {
     /// Fires when a group first appears that was absent in a longer baseline.
     #[serde(default)]
     firstseen: Vec<RawFirstSeen>,
+    /// Fires on connections that repeat at a regular interval (a C2 beacon).
+    #[serde(default)]
+    beacon: Vec<RawBeacon>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -147,6 +150,75 @@ impl RawFirstSeen {
             group_by: self.group_by,
             having: default_having(),
             values: BTreeMap::new(),
+            summary: self.summary,
+            mitre: self.mitre,
+            match_on: None,
+            enabled: self.enabled,
+        })
+    }
+}
+
+/// Fires on a group whose events repeat at a steady interval — the signature of a
+/// command-and-control beacon. Needs `min_hits` connections whose average gap is in
+/// [`min_interval`, `max_interval`] with a jitter (stddev/mean of the gaps) at most
+/// `max_jitter`.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawBeacon {
+    id: String,
+    name: String,
+    severity: String,
+    description: String,
+    window: String,
+    #[serde(rename = "where")]
+    condition: String,
+    group_by: Vec<String>,
+    min_hits: u64,
+    min_interval: String,
+    max_interval: String,
+    max_jitter: f64,
+    summary: String,
+    #[serde(default)]
+    mitre: Vec<String>,
+    #[serde(default = "yes")]
+    enabled: bool,
+}
+
+impl RawBeacon {
+    fn into_raw(self) -> anyhow::Result<RawRule> {
+        check_fragment(&self.condition, "where")?;
+        let lo = parse_duration(&self.min_interval).map_err(anyhow::Error::msg).context("min_interval")?;
+        let hi = parse_duration(&self.max_interval).map_err(anyhow::Error::msg).context("max_interval")?;
+        ensure!(hi >= lo, "max_interval must be at least min_interval");
+        ensure!(self.min_hits >= 3, "min_hits must be at least 3 (two gaps are needed)");
+        ensure!((0.0..=2.0).contains(&self.max_jitter), "max_jitter must be between 0 and 2");
+        let _ = group_exprs(&self.group_by)?;
+        // The gaps between consecutive connections, in seconds (the leading 0 dropped).
+        let gaps = "arraySlice(arrayDifference(arraySort(groupArray(toUnixTimestamp(timestamp)))), 2)";
+        let (lo, hi, min) = (lo.as_secs(), hi.as_secs(), self.min_hits);
+        let values = BTreeMap::from([
+            ("beacon_interval".to_owned(), format!("if(count() >= {min}, round(arrayReduce('avg', {gaps}), 1), 0)")),
+            (
+                "beacon_jitter".to_owned(),
+                format!(
+                    "if(count() >= {min}, round(arrayReduce('stddevPop', {gaps}) / arrayReduce('avg', {gaps}), 3), 999)"
+                ),
+            ),
+        ]);
+        let having = format!(
+            "hits >= {min} AND beacon_interval >= {lo} AND beacon_interval <= {hi} AND beacon_jitter <= {}",
+            self.max_jitter,
+        );
+        Ok(RawRule {
+            id: self.id,
+            name: self.name,
+            severity: self.severity,
+            description: self.description,
+            window: self.window,
+            condition: self.condition,
+            group_by: self.group_by,
+            having,
+            values,
             summary: self.summary,
             mitre: self.mitre,
             match_on: None,
@@ -480,6 +552,14 @@ pub fn parse(text: &str) -> anyhow::Result<Vec<Rule>> {
         let rule = raw.into_raw().and_then(Rule::from_raw).with_context(|| format!("first-seen rule {id}"))?;
         rules.push(rule);
     }
+    for raw in file.beacon {
+        if !raw.enabled {
+            continue;
+        }
+        let id = raw.id.clone();
+        let rule = raw.into_raw().and_then(Rule::from_raw).with_context(|| format!("beacon rule {id}"))?;
+        rules.push(rule);
+    }
     Ok(rules)
 }
 
@@ -574,6 +654,28 @@ mod tests {
         assert!(q.contains("dictGetOrDefault('siem.geo'"), "country field expands to a geo lookup");
     }
 
+    #[test]
+    fn beacon_measures_interval_and_jitter() {
+        let rule = parse(
+            "[[beacon]]\nid = \"c2\"\nname = \"x\"\nseverity = \"high\"\ndescription = \"x\"\nwindow = \"2h\"\n\
+             where = \"event_type = 'connection_opened'\"\ngroup_by = [\"host\", \"dst_ip\"]\n\
+             min_hits = 8\nmin_interval = \"20s\"\nmax_interval = \"1h\"\nmax_jitter = 0.12\n\
+             summary = \"{host} to {dst_ip} every {beacon_interval}s ({beacon_jitter})\"",
+        )
+        .unwrap()
+        .remove(0);
+        let q = rule.query();
+        assert!(q.contains("arrayDifference(arraySort(groupArray(toUnixTimestamp(timestamp))))"), "{q}");
+        assert!(q.contains("hits >= 8") && q.contains("beacon_interval >= 20") && q.contains("beacon_interval <= 3600"));
+        assert!(q.contains("beacon_jitter <= 0.12"), "{q}");
+    }
+
+    #[test]
+    fn new_kinds_reject_mistakes() {
+        let base = "[[beacon]]\nid = \"c2\"\nname = \"x\"\nseverity = \"high\"\ndescription = \"x\"\nwindow = \"2h\"\n\
+             where = \"1\"\ngroup_by = [\"host\"]\nmin_hits = 8\nmin_interval = \"20s\"\nmax_interval = \"1h\"\nmax_jitter = 0.12\nsummary = \"{host}\"";
+        assert!(format!("{:#}", parse(&base.replace("min_hits = 8", "min_hits = 2")).unwrap_err()).contains("min_hits"));
+        assert!(format!("{:#}", parse(&base.replace("where = \"1\"", "where = \"a; DROP\"")).unwrap_err()).contains(';'));
         let fs = "[[firstseen]]\nid = \"x\"\nname = \"x\"\nseverity = \"low\"\ndescription = \"x\"\nwindow = \"15m\"\nbaseline = \"5m\"\nwhere = \"1\"\ngroup_by = [\"host\"]\nsummary = \"{host}\"";
         assert!(format!("{:#}", parse(fs).unwrap_err()).contains("baseline"), "baseline must exceed window");
     }
