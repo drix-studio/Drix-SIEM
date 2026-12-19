@@ -47,7 +47,9 @@ on() {
     # Sign-in: ask the running SIEM for a certificate for this Mac (recorded, so it
     # shows on the Devices page and can be revoked). Falls back to no certificate if
     # the SIEM is not running or sign-in is off.
-    local cert_args=""
+    # An array, not a string: the paths contain spaces ("Application Support/Drix
+    # SIEM"), so word-splitting a string would break each path into several arguments.
+    local -a cert_args=()
     local name
     name=$(scutil --get LocalHostName 2>/dev/null || hostname -s)
     if docker compose exec -T api siem-api agent-cert "$name" > "$folder/agent.pem" 2>/dev/null &&
@@ -56,7 +58,7 @@ on() {
         sed -n '/BEGIN.*PRIVATE KEY/,$p' "$folder/agent.pem" > "$folder/agent.key"
         rm -f "$folder/agent.pem"
         chmod 600 "$folder/agent.key"
-        cert_args="--cert-file $folder/agent.crt --key-file $folder/agent.key"
+        cert_args=(--cert-file "$folder/agent.crt" --key-file "$folder/agent.key")
     else
         rm -f "$folder/agent.pem"
         echo "Note: could not get a sign-in certificate (is the SIEM running?); connecting without one."
@@ -67,8 +69,8 @@ on() {
     plutil -insert Label -string "$label" "$plist"
     plutil -insert ProgramArguments -array "$plist"
     local argument
-    # shellcheck disable=SC2086  # cert_args is intentionally word-split
-    for argument in "$folder/siem-agent" --server localhost:6514 --ca-file "$folder/ca.crt" $cert_args; do
+    # ${cert_args[@]+...} keeps `set -u` happy with an empty array on bash 3.2 (macOS).
+    for argument in "$folder/siem-agent" --server localhost:6514 --ca-file "$folder/ca.crt" ${cert_args[@]+"${cert_args[@]}"}; do
         plutil -insert ProgramArguments -string "$argument" -append "$plist"
     done
     plutil -insert RunAtLoad -bool true "$plist"
