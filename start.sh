@@ -20,6 +20,16 @@
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")"
 
+# Keep Docker on the native architecture of the Linux server (or Mac).
+host_os=$(uname -s)
+host_arch=$(uname -m)
+case "$host_os:$host_arch" in
+    Linux:x86_64|Linux:amd64|Darwin:x86_64|Darwin:amd64) docker_arch=amd64 ;;
+    Linux:aarch64|Linux:arm64|Darwin:aarch64|Darwin:arm64) docker_arch=arm64 ;;
+    *) printf 'Error: unsupported platform: %s %s\n' "$host_os" "$host_arch" >&2; exit 1 ;;
+esac
+export DOCKER_DEFAULT_PLATFORM="linux/$docker_arch"
+
 url=https://localhost:8443
 export DOCKER_CLI_HINTS=false # no advertisements after errors
 
@@ -30,7 +40,7 @@ check_docker() {
     command -v docker >/dev/null || fail "Docker is not installed. See https://docs.docker.com/get-docker/"
     docker compose version >/dev/null 2>&1 || fail "the Docker Compose plugin is missing"
     docker info >/dev/null 2>&1 && return
-    if [ "$(uname)" = Darwin ] && open -a Docker 2>/dev/null; then
+    if [ "$host_os" = Darwin ] && open -a Docker 2>/dev/null; then
         echo "Starting Docker Desktop..."
         for _ in $(seq 60); do
             sleep 2
@@ -111,12 +121,12 @@ status() {
     if [ "${waiting:-0}" -gt 0 ]; then
         echo "Batches on disk, not in ClickHouse: $((waiting)). See the README about the spool."
     fi
-    if [ "$(uname)" = Darwin ]; then scripts/mac-logs.sh status; fi
+    if [ "$host_os" = Darwin ]; then scripts/mac-logs.sh status; fi
 }
 
 open_page() {
     need_running
-    if command -v open >/dev/null && [ "$(uname)" = Darwin ]; then open "$url"
+    if command -v open >/dev/null && [ "$host_os" = Darwin ]; then open "$url"
     elif command -v xdg-open >/dev/null; then xdg-open "$url" >/dev/null 2>&1
     else echo "Open $url in a browser."; fi
 }
@@ -137,9 +147,12 @@ run() {
         status) status ;;
         open) open_page ;;
         logs) docker compose logs --tail 100 --follow "$@" ;;
-        mac-logs) scripts/mac-logs.sh "${1:-status}" ;;
+        mac-logs)
+            [ "$host_os" = Darwin ] || fail "mac-logs is only available on macOS"
+            scripts/mac-logs.sh "${1:-status}" ;;
         samples) need_running; scripts/send-samples.sh ;;
         toggle-mac-logs) # used by the menu
+            [ "$host_os" = Darwin ] || fail "Mac log collection is only available on macOS"
             if scripts/mac-logs.sh status | grep -q 'off$'; then scripts/mac-logs.sh on; else scripts/mac-logs.sh off; fi ;;
         add-user) need_running; ask_name "${1:-}"; siem_api user add "$name" ;;
         password) need_running; ask_name "${1:-}"; siem_api user passwd "$name" ;;
@@ -159,9 +172,11 @@ menu() {
  3) Service logs       8) Start / restart
  4) Send sample logs   9) Rebuild after code changes
  5) Add an account     0) Stop the SIEM
- m) Logs from this Mac: turn on or off
- q) Quit (the SIEM keeps running)
 TEXT
+        if [ "$host_os" = Darwin ]; then
+            echo ' m) Logs from this Mac: turn on or off'
+        fi
+        echo ' q) Quit (the SIEM keeps running)'
         read -r -p "> " choice || return 0
         case "$choice" in
             1) command=status ;; 2) command=open ;; 3) command=logs ;; 4) command=samples ;; 5) command=add-user ;;

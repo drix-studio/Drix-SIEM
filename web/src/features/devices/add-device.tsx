@@ -12,13 +12,13 @@ import {
   DropdownMenuTrigger,
 } from '@/components/ui/dropdown-menu'
 import { ToggleGroup, ToggleGroupItem } from '@/components/ui/toggle-group'
+import { Input } from '@/components/ui/input'
 import { type AgentInfo, api } from '@/lib/api'
 import { useRequest } from '@/lib/use-request'
 
 const KINDS = {
   linux: 'Linux',
   windows: 'Windows',
-  mac: 'This Mac',
   unifi: 'UniFi gateway',
 } as const
 type Kind = keyof typeof KINDS
@@ -65,18 +65,7 @@ export function AddDevice({ open, onOpenChange }: { open: boolean; onOpenChange:
 function Steps({ kind, info }: { kind: Kind; info: AgentInfo }) {
   const usable = info.servers.filter((s) => !LOCAL.includes(s))
   const [server, setServer] = useState(usable[0] ?? info.servers[0] ?? '')
-  if (kind === 'mac') {
-    return (
-      <Instructions>
-        <Step n={1}>
-          In the Drix SIEM folder on this Mac, run:
-          <Command text="./start.sh mac-logs on" />
-          It sends screen locks, failed passwords, sudo, privacy prompts and malware scans, and stops with{' '}
-          <code className="font-mono">./start.sh mac-logs off</code>.
-        </Step>
-      </Instructions>
-    )
-  }
+  const [name, setName] = useState('')
   const chooser = (
     <ServerChoice servers={info.servers} usable={usable} value={server} onChange={setServer} port={kind === 'unifi' ? 514 : info.port} />
   )
@@ -106,14 +95,27 @@ function Steps({ kind, info }: { kind: Kind; info: AgentInfo }) {
   return (
     <Instructions>
       {chooser}
+      <label className="mt-3 block text-sm">
+        Device name
+        <Input
+          className="mt-1"
+          value={name}
+          onChange={(event) => setName(event.target.value)}
+          placeholder="for example: web-server-01"
+          maxLength={64}
+        />
+      </label>
       <Step n={1}>
         <span className="flex flex-wrap items-center justify-between gap-2">
           {system === 'linux' ? 'Download the installer.' : 'Download the agent.'} It contains everything, including this SIEM’s
           certificate.
-          <Button asChild size="sm" variant="outline" disabled={!server}>
-            <a href={server ? api.installerUrl(system, server) : undefined} download={file}>
-              <DownloadIcon aria-hidden /> {file}
-            </a>
+          <Button
+            size="sm"
+            variant="outline"
+            disabled={!server || !name.trim()}
+            onClick={() => downloadInstaller(system, server, name.trim(), file)}
+          >
+            <DownloadIcon aria-hidden /> {file}
           </Button>
         </span>
       </Step>
@@ -148,6 +150,25 @@ function Steps({ kind, info }: { kind: Kind; info: AgentInfo }) {
       </p>
     </Instructions>
   )
+}
+
+async function downloadInstaller(system: 'linux' | 'windows', server: string, name: string, file: string) {
+  try {
+    const response = await fetch(api.installerUrl(system, server, name), { credentials: 'include' })
+    if (!response.ok) {
+      const body: unknown = await response.json().catch(() => null)
+      const message = body && typeof body === 'object' && 'error' in body ? String(body.error) : `HTTP ${response.status}`
+      throw new Error(message)
+    }
+    const url = URL.createObjectURL(await response.blob())
+    const link = document.createElement('a')
+    link.href = url
+    link.download = file
+    link.click()
+    URL.revokeObjectURL(url)
+  } catch (error) {
+    toast.error('Could not download the installer', { description: error instanceof Error ? error.message : String(error) })
+  }
 }
 
 function ServerChoice(props: { servers: string[]; usable: string[]; value: string; onChange: (s: string) => void; port: number }) {
