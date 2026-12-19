@@ -280,6 +280,9 @@ names and public addresses first.
   `source`, `parsing`, `country` (two letters: `country:CN`) and `listed` (`listed:listed`
   for any blocklist, or `malicious`, `botnet`, `scanner`, `tor`). Use quotes for spaces:
   `host:"Office UDM Pro"`.
+- **Attack map** draws a globe with a glowing arc from every source country to this
+  network, points sized by how much came from each, and a ranked list; click a country
+  to see its events. Needs threat intelligence (country data) enabled.
 - **Devices** lists everything that sends logs, when it was last heard from, and its
   activity over 24 hours. **Add a device** makes the agent installers.
 - In an event's details, every underlined value starts a search for it.

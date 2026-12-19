@@ -70,6 +70,56 @@ struct FacetValue {
     note: String,
 }
 
+/// Source countries of the matching events, for the attack map's globe.
+#[derive(Debug, Serialize)]
+pub struct Geo {
+    /// False when the geo dictionary is not loaded (threat intelligence is off).
+    available: bool,
+    countries: Vec<GeoCountry>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct GeoCountry {
+    /// Two-letter country code of the source address.
+    country: String,
+    events: u64,
+    /// High and critical severity, the ones worth an arc that stands out.
+    high: u64,
+}
+
+pub async fn geo(
+    State(state): State<Arc<AppState>>,
+    user: CurrentUser,
+    params: Result<Query<SearchParams>, QueryRejection>,
+) -> Result<Json<Geo>, ApiError> {
+    user.require(Permission::ViewEvents)?;
+    let Query(params) = params.map_err(|e| ApiError::BadRequest(e.body_text()))?;
+    if params.limit.is_some() || params.cursor.is_some() {
+        return Err(ApiError::BadRequest("the map has no pages".to_owned()));
+    }
+    let w = filters(&params)?;
+    let detail = serde_json::to_value(&params).map_err(anyhow::Error::from)?;
+    state.store.audit(&user.username, &user.ip.to_string(), "events.geo", "success", detail).await?;
+    let sql = format!(
+        concat!(
+            "SELECT ",
+            country!("src_ip"),
+            " AS country, count() AS events, countIf(severity IN ('high', 'critical')) AS high \
+             FROM siem.events WHERE {condition} AND ",
+            country!("src_ip"),
+            " != '' GROUP BY country ORDER BY events DESC LIMIT 300"
+        ),
+        condition = w.sql,
+    );
+    // Without threat intelligence the `siem.geo` dictionary does not exist and the
+    // query fails; show an empty map rather than an error.
+    match state.clickhouse.select::<GeoCountry>(&sql, &w.params).await {
+        Ok(countries) => Ok(Json(Geo { available: true, countries })),
+        Err(siem_clickhouse::Error::Server { .. }) => Ok(Json(Geo { available: false, countries: Vec::new() })),
+        Err(error) => Err(error.into()),
+    }
+}
+
 pub async fn summary(
     State(state): State<Arc<AppState>>,
     user: CurrentUser,

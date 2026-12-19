@@ -189,6 +189,13 @@ export interface IntelSource {
   loaded_at: string
 }
 
+/** Source countries of matching events, for the attack map. */
+export interface Geo {
+  /** False when the geo dictionary is not loaded (threat intelligence is off). */
+  available: boolean
+  countries: { country: string; events: number; high: number }[]
+}
+
 export interface AgentInfo {
   /** Names and addresses in the collector's certificate. */
   servers: string[]
@@ -244,6 +251,7 @@ export const api = {
     request<SearchResult>(`/events?${params}`, { signal }),
   summary: (params: URLSearchParams, signal: AbortSignal) =>
     request<Summary>(`/events/summary?${params}`, { signal }),
+  geo: (params: URLSearchParams, signal: AbortSignal) => request<Geo>(`/events/geo?${params}`, { signal }),
   audit: (params: URLSearchParams, signal?: AbortSignal) => request<AuditPage>(`/audit?${params}`, { signal }),
   sessions: (_query: URLSearchParams, signal: AbortSignal) => request<SessionInfo[]>('/account/sessions', { signal }),
   endOtherSessions: () => request<{ ended: number }>('/account/sessions/end-others', post({})),

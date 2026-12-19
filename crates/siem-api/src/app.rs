@@ -86,6 +86,7 @@ pub fn router(state: Arc<AppState>, web_dir: &Path) -> Router {
         .route("/admin/roles/{id}", axum::routing::patch(users::update_role).delete(users::delete_role))
         .route("/events", get(search::search))
         .route("/events/summary", get(summary::summary))
+        .route("/events/geo", get(summary::geo))
         .fallback(async || ApiError::NotFound)
         .layer(middleware::from_fn(require_custom_header))
         .layer(DefaultBodyLimit::max(16 * 1024))
