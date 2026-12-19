@@ -116,3 +116,19 @@ group_by = ["user", "src_ip"]
 values = { country = "any(dictGetOrDefault('siem.geo', 'country', tuple(assumeNotNull(src_ip)), ''))" }
 summary = "{user} logged in from {country} ({src_ip}) for the first time in 30 days"
 mitre = ["T1078"]
+# --- First seen: a successful login from a country never seen for that host. ---
+[[firstseen]]
+id = "new-country-login"
+name = "Login from a new country"
+severity = "medium"
+description = """
+A host had a successful login from a country it had never been reached from before
+(over the baseline period). Normal for someone travelling or on a VPN, but also what
+a stolen password looks like. Confirm the person really logged in from there. Needs
+threat intelligence (country data) enabled."""
+window = "15m"
+baseline = "21d"
+where = "event_category = 'authentication' AND outcome = 'success'"
+group_by = ["host", "src_country"]
+summary = "{host} had its first login from {src_country}"
+mitre = ["T1078"]

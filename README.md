@@ -183,7 +183,17 @@ running. `values` adds named aggregates such as `ports = "uniqExact(dst_port)"` 
 `having` and `summary`. `dictGetOrDefault('siem.geo', 'country', ...)` and
 `siem.intel` give an address's country and blocklists. `match_on = "ingested_at"` makes
 the window use arrival time instead of the sender's own time, for rules that must not be
-dodged by backdating a log line.
+dodged by backdating a log line. `group_by` also accepts `src_country` and `dst_country`,
+looked up from the address.
+
+### Behavioural rule types
+
+Besides the threshold rule above, three richer kinds live in the same files. Each is
+written as its own table and still produces ordinary, growing alerts:
+
+- **`[[firstseen]]`** — fires when a group appears that was not seen in a longer
+  `baseline`. For example `group_by = ["host", "src_country"]`, `baseline = "21d"`:
+  the first successful login to a host from a country it was never reached from before.
 
 ## Countries and blocklists
 

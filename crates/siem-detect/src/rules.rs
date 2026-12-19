@@ -38,6 +38,9 @@ use crate::duration::{format_duration, parse_duration};
 struct RuleFile {
     #[serde(default)]
     rule: Vec<RawRule>,
+    /// Fires when a group first appears that was absent in a longer baseline.
+    #[serde(default)]
+    firstseen: Vec<RawFirstSeen>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -77,6 +80,81 @@ fn yes() -> bool {
     true
 }
 
+/// A condition that will be pasted into a larger query must be a single, harmless
+/// fragment: not empty, and without the ';' that could end the statement.
+fn check_fragment(sql: &str, what: &str) -> anyhow::Result<()> {
+    ensure!(!sql.trim().is_empty(), "{what} is empty");
+    ensure!(!sql.contains(';'), "{what} must not contain ';'");
+    Ok(())
+}
+
+/// The SQL for one group's columns, as a comma-separated list, validating the names.
+fn group_exprs(names: &[String]) -> anyhow::Result<String> {
+    ensure!(!names.is_empty(), "at least one group field is required");
+    let mut exprs = Vec::new();
+    for name in names {
+        let field =
+            Field::from_name(name).with_context(|| format!("unknown field {name:?} in group list"))?;
+        exprs.push(field.sql());
+    }
+    Ok(exprs.join(", "))
+}
+
+/// Fires when a group (for example host + src_country) appears in the window that was
+/// not seen anywhere in the longer `baseline` before it: a first-of-its-kind event.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawFirstSeen {
+    id: String,
+    name: String,
+    severity: String,
+    description: String,
+    window: String,
+    /// How far back counts as "already known", e.g. "14d". Must exceed the window.
+    baseline: String,
+    #[serde(rename = "where")]
+    condition: String,
+    group_by: Vec<String>,
+    summary: String,
+    #[serde(default)]
+    mitre: Vec<String>,
+    #[serde(default = "yes")]
+    enabled: bool,
+}
+
+impl RawFirstSeen {
+    fn into_raw(self) -> anyhow::Result<RawRule> {
+        check_fragment(&self.condition, "where")?;
+        let window = parse_duration(&self.window).map_err(anyhow::Error::msg).context("window")?;
+        let baseline = parse_duration(&self.baseline).map_err(anyhow::Error::msg).context("baseline")?;
+        ensure!(baseline > window, "baseline must be longer than window");
+        let exprs = group_exprs(&self.group_by)?;
+        let (window_s, total_s) = (window.as_secs(), window.as_secs() + baseline.as_secs());
+        // Keep events whose group never appeared in [now-window-baseline, now-window).
+        let condition = format!(
+            "({c}) AND ({exprs}) NOT IN (SELECT {exprs} FROM siem.events \
+             WHERE timestamp < now() - INTERVAL {window_s} SECOND \
+             AND timestamp >= now() - INTERVAL {total_s} SECOND AND ({c}))",
+            c = self.condition,
+        );
+        Ok(RawRule {
+            id: self.id,
+            name: self.name,
+            severity: self.severity,
+            description: self.description,
+            window: self.window,
+            condition,
+            group_by: self.group_by,
+            having: default_having(),
+            values: BTreeMap::new(),
+            summary: self.summary,
+            mitre: self.mitre,
+            match_on: None,
+            enabled: self.enabled,
+        })
+    }
+}
+
 /// Event fields a rule may group by. Each becomes part of what an alert is about
 /// (its entity), and of the link to the matching events.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -89,7 +167,16 @@ pub enum Field {
     EventType,
     Process,
     SourceType,
+    SrcCountry,
+    DstCountry,
 }
+
+/// Two-letter country of an address, from the `siem.geo` dictionary (needs threat
+/// intelligence enabled); '' for private, unknown or missing addresses.
+const SRC_COUNTRY: &str =
+    "if(src_ip IS NULL, '', dictGetOrDefault('siem.geo', 'country', tuple(assumeNotNull(src_ip)), ''))";
+const DST_COUNTRY: &str =
+    "if(dst_ip IS NULL, '', dictGetOrDefault('siem.geo', 'country', tuple(assumeNotNull(dst_ip)), ''))";
 
 impl Field {
     pub fn name(self) -> &'static str {
@@ -102,6 +189,8 @@ impl Field {
             Field::EventType => "event_type",
             Field::Process => "process",
             Field::SourceType => "source_type",
+            Field::SrcCountry => "src_country",
+            Field::DstCountry => "dst_country",
         }
     }
 
@@ -115,6 +204,8 @@ impl Field {
             Field::EventType,
             Field::Process,
             Field::SourceType,
+            Field::SrcCountry,
+            Field::DstCountry,
         ]
         .into_iter()
         .find(|field| field.name() == name)
@@ -132,6 +223,8 @@ impl Field {
             Field::EventType => "event_type",
             Field::Process => "process",
             Field::SourceType => "source_type",
+            Field::SrcCountry => SRC_COUNTRY,
+            Field::DstCountry => DST_COUNTRY,
         }
     }
 
@@ -146,6 +239,8 @@ impl Field {
             Field::EventType => "event_type != ''",
             Field::Process => "process != ''",
             Field::SourceType => "source_type != ''",
+            Field::SrcCountry => "src_ip IS NOT NULL",
+            Field::DstCountry => "dst_ip IS NOT NULL",
         }
     }
 }
@@ -218,7 +313,7 @@ impl Rule {
         let mut group_by = Vec::new();
         for name in &raw.group_by {
             let field = Field::from_name(name).with_context(|| {
-                format!("group_by {name:?}: use src_ip, dst_ip, dst_port, user, host, event_type, process or source_type")
+                format!("group_by {name:?}: use src_ip, dst_ip, dst_port, user, host, event_type, process, source_type, src_country or dst_country")
             })?;
             ensure!(!group_by.contains(&field), "group_by names {name} twice");
             group_by.push(field);
@@ -376,6 +471,15 @@ pub fn parse(text: &str) -> anyhow::Result<Vec<Rule>> {
         let id = raw.id.clone();
         rules.push(Rule::from_raw(raw).with_context(|| format!("rule {id}"))?);
     }
+    // The new kinds expand to an ordinary rule, then go through the same checks.
+    for raw in file.firstseen {
+        if !raw.enabled {
+            continue;
+        }
+        let id = raw.id.clone();
+        let rule = raw.into_raw().and_then(Rule::from_raw).with_context(|| format!("first-seen rule {id}"))?;
+        rules.push(rule);
+    }
     Ok(rules)
 }
 
@@ -451,6 +555,27 @@ mod tests {
             parse(&SCAN.replace("\"medium\"", "\"medium\"\n        match_on = \"yesterday\"")).unwrap_err()
         );
         assert!(bad.contains("match_on"), "{bad}");
+    }
+
+    #[test]
+    fn first_seen_checks_against_a_baseline() {
+        let rule = parse(
+            "[[firstseen]]\nid = \"new-country\"\nname = \"x\"\nseverity = \"medium\"\ndescription = \"x\"\n\
+             window = \"15m\"\nbaseline = \"21d\"\nwhere = \"outcome = 'success'\"\n\
+             group_by = [\"host\", \"src_country\"]\nsummary = \"{host} from {src_country}\"",
+        )
+        .unwrap()
+        .remove(0);
+        let q = rule.query();
+        assert!(q.contains("NOT IN (SELECT"), "{q}");
+        // Baseline ends at the window start (900s) and reaches back window+baseline
+        // (900 + 21*86400 = 1_815_300s).
+        assert!(q.contains("INTERVAL 900 SECOND") && q.contains("INTERVAL 1815300 SECOND"), "{q}");
+        assert!(q.contains("dictGetOrDefault('siem.geo'"), "country field expands to a geo lookup");
+    }
+
+        let fs = "[[firstseen]]\nid = \"x\"\nname = \"x\"\nseverity = \"low\"\ndescription = \"x\"\nwindow = \"15m\"\nbaseline = \"5m\"\nwhere = \"1\"\ngroup_by = [\"host\"]\nsummary = \"{host}\"";
+        assert!(format!("{:#}", parse(fs).unwrap_err()).contains("baseline"), "baseline must exceed window");
     }
 
     #[test]
