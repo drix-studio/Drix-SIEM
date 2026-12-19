@@ -1,34 +1,78 @@
-import { GlobeIcon } from 'lucide-react'
+import { ArrowRight, GlobeIcon, Minus, Plus, RotateCcw, X } from 'lucide-react'
 import { useEffect, useMemo, useRef, useState } from 'react'
-import Globe, { type GlobeMethods } from 'react-globe.gl'
-import * as THREE from 'three'
 import { PageHeader } from '@/components/page-header'
 import { Panel } from '@/components/panel'
 import { RangePicker } from '@/components/range-picker'
 import { EmptyState, ErrorState } from '@/components/states'
+import DotGlobe, { type DotGlobeApi, type Pin } from '@/features/map/dot-globe'
 import { api } from '@/lib/api'
-import { place } from '@/lib/countries'
+import { countryCentroid, countryName, distanceKm, flagOf } from '@/lib/country-centroids'
 import { type Filters, timeOnly, toUrl } from '@/lib/filters'
 import { number } from '@/lib/format'
 import { navigate } from '@/lib/router'
 import { useQuery } from '@/lib/use-query'
 import { useRequest } from '@/lib/use-request'
 
-// Where the attack arcs converge: the defended network's own location. It only
-// affects the picture; change it to your site's rough latitude and longitude.
-const HOME = { lat: 55.68, lng: 12.57, name: 'This network' }
+// Where every arc lands: the defended network's own rough location. It only
+// affects the picture; change it to your site's latitude and longitude.
+const HOME = { label: 'This network', lat: 55.68, lng: 12.57 }
+// DotGlobe draws at most 24 arcs from the hub, so keep the busiest 23 countries.
+const MAX_COUNTRIES = 23
 
-// A dark ocean-blue sphere, so the glowing arcs and points stand out without needing
-// an external map texture (the SIEM stays self-contained and works offline).
-const GLOBE_MATERIAL = new THREE.MeshPhongMaterial({ color: '#0d1b2a', emissive: '#060d16', shininess: 6 })
+// The globe runs in WebGL and needs concrete colours, not var(--token): read the
+// live design-token values off the page so it follows the light / dark theme.
+interface Look {
+  dot: string
+  ocean: string
+  glow: string
+  attack: string
+  label: string
+}
+const FALLBACK: Look = { dot: '#7d7d87', ocean: '#1c1c1f', glow: '#6ea3f7', attack: '#e5203f', label: '#ededef' }
+
+function readLook(el: Element): Look {
+  const cs = getComputedStyle(el)
+  const v = (name: string, fb: string) => cs.getPropertyValue(name).trim() || fb
+  return {
+    dot: v('--bar', FALLBACK.dot),
+    ocean: v('--card', FALLBACK.ocean),
+    glow: v('--accent-strong', FALLBACK.glow),
+    attack: v('--critical', FALLBACK.attack),
+    label: v('--foreground', FALLBACK.label),
+  }
+}
+
+function useThemeLook(ref: React.RefObject<HTMLElement | null>): Look {
+  const [look, setLook] = useState<Look>(FALLBACK)
+  useEffect(() => {
+    const el = ref.current
+    if (!el) return
+    const update = () => setLook(readLook(el))
+    update()
+    // re-read when the theme flips (the .dark class toggles on <html>)
+    const mo = new MutationObserver(update)
+    mo.observe(document.documentElement, { attributes: true, attributeFilter: ['class'] })
+    return () => mo.disconnect()
+  }, [ref])
+  return look
+}
 
 interface Located {
   country: string
   events: number
   high: number
-  lat: number
-  lng: number
   name: string
+  at: { lat: number; lng: number }
+}
+
+function Stat({ label, value, sub }: { label: string; value: string; sub?: string }) {
+  return (
+    <div className="min-w-0">
+      <div className="text-[10.5px] font-medium uppercase tracking-[0.06em] text-muted-foreground">{label}</div>
+      <div className="mt-0.5 truncate font-mono text-[17px] font-semibold tabular-nums text-foreground">{value}</div>
+      {sub && <div className="truncate text-[11px] text-muted-foreground">{sub}</div>}
+    </div>
+  )
 }
 
 export default function AttackMapPage() {
@@ -36,74 +80,53 @@ export default function AttackMapPage() {
   const geo = useRequest(api.geo, query)
   const go = (change: Partial<Filters>) => navigate(`/map${toUrl({ ...filters, ...change })}`)
 
-  const located = useMemo<Located[]>(() => {
-    const rows = geo.data?.countries ?? []
-    return rows.flatMap((c) => {
-      const p = place(c.country)
-      return p ? [{ ...c, lat: p.lat, lng: p.lng, name: p.name }] : []
-    })
+  const ref = useRef<HTMLDivElement | null>(null)
+  const globeApi = useRef<DotGlobeApi | null>(null)
+  const look = useThemeLook(ref)
+  const [sel, setSel] = useState<string | null>(null)
+
+  // Place each country at its centroid, busiest first; drop the ones we can't place.
+  const { located, pins, unplaced, total } = useMemo(() => {
+    const rows = [...(geo.data?.countries ?? [])].sort((a, b) => b.events - a.events)
+    const located: Located[] = []
+    const pins: Pin[] = [HOME]
+    let unplaced = 0
+    const top = rows[0]?.events || 1
+    for (const c of rows) {
+      const at = countryCentroid(c.country)
+      if (!at) {
+        unplaced += 1
+        continue
+      }
+      if (located.length >= MAX_COUNTRIES) continue
+      const onHub = Math.abs(at.lat - HOME.lat) < 1 && Math.abs(at.lng - HOME.lng) < 1
+      // arc thickness follows the share of events (square root, so small ones stay visible)
+      pins.push({ label: onHub ? '' : countryName(c.country), ...at, weight: Math.sqrt(c.events / top) })
+      located.push({ country: c.country, events: c.events, high: c.high, name: countryName(c.country), at })
+    }
+    const total = rows.reduce((n, c) => n + c.events, 0)
+    return { located, pins, unplaced, total }
   }, [geo.data])
 
-  const total = located.reduce((sum, c) => sum + c.events, 0)
-  const max = located.reduce((m, c) => Math.max(m, c.events), 1)
-
-  const points = useMemo(
-    () => [
-      { lat: HOME.lat, lng: HOME.lng, size: 0.8, color: '#4ade80', label: HOME.name, home: true },
-      ...located.map((c) => ({
-        lat: c.lat,
-        lng: c.lng,
-        // Area roughly proportional to the count, on a log scale so a few huge
-        // sources do not dwarf everything else.
-        size: 0.25 + (Math.log1p(c.events) / Math.log1p(max)) * 0.9,
-        color: c.high > 0 ? '#f87171' : '#fbbf24',
-        label: `${c.name}: ${number(c.events)} events${c.high ? ` (${number(c.high)} high)` : ''}`,
-        home: false,
-      })),
-    ],
-    [located, max],
-  )
-
-  const arcs = useMemo(
-    () =>
-      located.map((c) => ({
-        startLat: c.lat,
-        startLng: c.lng,
-        endLat: HOME.lat,
-        endLng: HOME.lng,
-        // Red when any event from here was high/critical, amber otherwise.
-        color: c.high > 0 ? ['#ef4444', '#fca5a5'] : ['#f59e0b', '#fcd34d'],
-        stroke: 0.3 + (Math.log1p(c.events) / Math.log1p(max)) * 0.7,
-      })),
-    [located, max],
-  )
-
-  // Size the globe to its container, and spin it slowly.
-  const box = useRef<HTMLDivElement>(null)
-  const globe = useRef<GlobeMethods | undefined>(undefined)
-  const [size, setSize] = useState({ w: 0, h: 0 })
+  const idx = sel ? located.findIndex((c) => c.country === sel) : -1
+  const cur = idx >= 0 ? located[idx] : null
+  // a selection that has dropped out of the data (new window) is cleared
   useEffect(() => {
-    const el = box.current
-    if (!el) return
-    const measure = () => setSize({ w: el.clientWidth, h: el.clientHeight })
-    measure()
-    const observer = new ResizeObserver(measure)
-    observer.observe(el)
-    return () => observer.disconnect()
-  }, [])
-  useEffect(() => {
-    const controls = globe.current?.controls()
-    if (controls) {
-      controls.autoRotate = true
-      controls.autoRotateSpeed = 0.35
-      controls.enableZoom = true
-    }
-    globe.current?.pointOfView({ lat: 25, lng: HOME.lng, altitude: 2.4 }, 0)
-  }, [size.w])
+    if (sel && idx < 0 && located.length) setSel(null)
+  }, [sel, idx, located.length])
+
+  const select = (cc: string | null) => {
+    setSel((prev) => (prev === cc ? null : cc))
+  }
+  const names = located.map((c) => c.name).join(', ')
+  const share = cur && total ? cur.events / total : 0
+  const km = cur ? Math.round(distanceKm(cur.at, HOME) / 10) * 10 : 0
 
   const error = problem || geo.error
   const loading = !geo.data && !error
   const noData = geo.data && (located.length === 0 || total === 0)
+  const iconBtn =
+    'inline-flex h-7 w-7 items-center justify-center rounded-md border bg-card text-muted-foreground shadow-sm transition-colors hover:border-input hover:text-foreground disabled:opacity-40'
 
   return (
     <>
@@ -129,49 +152,162 @@ export default function AttackMapPage() {
       ) : (
         <div className="grid items-start gap-4 xl:grid-cols-[minmax(0,1fr)_17rem]">
           <Panel className="overflow-hidden">
-            <div ref={box} className="relative h-[clamp(24rem,70svh,52rem)] w-full bg-[#060d16]">
-              {size.w > 0 && (
-                <Globe
-                  ref={globe}
-                  width={size.w}
-                  height={size.h}
-                  backgroundColor="rgba(0,0,0,0)"
-                  globeMaterial={GLOBE_MATERIAL}
-                  showGraticules
-                  showAtmosphere
-                  atmosphereColor="#38bdf8"
-                  atmosphereAltitude={0.18}
-                  pointsData={points}
-                  pointLat="lat"
-                  pointLng="lng"
-                  pointColor="color"
-                  pointAltitude={0.01}
-                  pointRadius="size"
-                  pointLabel="label"
-                  pointsMerge={false}
-                  arcsData={arcs}
-                  arcColor="color"
-                  arcStroke="stroke"
-                  arcAltitudeAutoScale={0.4}
-                  arcDashLength={0.5}
-                  arcDashGap={0.25}
-                  arcDashInitialGap={() => Math.random()}
-                  arcDashAnimateTime={2200}
-                  arcsTransitionDuration={0}
-                />
-              )}
-              {loading && (
-                <div className="absolute inset-0 grid place-items-center text-sm text-muted-foreground">
-                  Loading the map…
-                </div>
-              )}
-              {noData && (
-                <div className="absolute inset-0 grid place-items-center text-center text-sm text-muted-foreground">
-                  No located sources in this period.
+            <div ref={ref} className="relative bg-[color:var(--card)]">
+              <div
+                className="relative mx-auto aspect-square w-full"
+                style={{ maxWidth: 'min(100%, clamp(24rem, 70svh, 52rem))' }}
+              >
+                {!loading && !noData && (
+                  <DotGlobe
+                    pins={pins}
+                    selected={idx >= 0 ? idx + 1 : -1}
+                    onSelect={(i) => select(located[i - 1]?.country ?? null)}
+                    apiRef={globeApi}
+                    arcs={{ mode: located.length > 0 ? 'hub' : 'off', color: look.attack, speed: 45 }}
+                    markers={{ color: look.attack, labelColor: look.label, size: 110, pulse: true, labels: true }}
+                    globe={{
+                      dotColor: look.dot,
+                      oceanColor: look.ocean,
+                      oceanOpacity: 92,
+                      glowColor: look.glow,
+                      glow: 45,
+                      size: 82,
+                      density: 55,
+                      dotSize: 55,
+                    }}
+                    motion={{ autoRotate: true, speed: 6, drag: true, startLng: HOME.lng, tilt: 24 }}
+                    background={{ transparent: true }}
+                    label={located.length ? `Attack origins: ${names}` : 'No geolocated attack sources'}
+                    style={{ width: '100%', height: '100%' }}
+                  />
+                )}
+                {loading && (
+                  <div className="absolute inset-0 grid place-items-center text-sm text-muted-foreground">
+                    Loading the map…
+                  </div>
+                )}
+                {noData && (
+                  <div className="absolute inset-0 grid place-items-center text-center text-sm text-muted-foreground">
+                    No located sources in this period.
+                  </div>
+                )}
+              </div>
+
+              {!loading && !noData && (
+                <div className="flex items-center justify-between gap-3 px-4 pb-3">
+                  <p className="min-w-0 text-[11.5px] text-muted-foreground">
+                    Click a country · drag to turn · pinch or{' '}
+                    <span className="whitespace-nowrap">Ctrl/⌘ + scroll</span> to zoom
+                  </p>
+                  <div className="flex shrink-0 items-center gap-1.5">
+                    <button
+                      type="button"
+                      className={iconBtn}
+                      onClick={() => globeApi.current?.zoomBy(1 / 1.5)}
+                      aria-label="Zoom out"
+                      title="Zoom out"
+                    >
+                      <Minus className="h-3.5 w-3.5" />
+                    </button>
+                    <button
+                      type="button"
+                      className={iconBtn}
+                      onClick={() => globeApi.current?.zoomBy(1.5)}
+                      aria-label="Zoom in"
+                      title="Zoom in"
+                    >
+                      <Plus className="h-3.5 w-3.5" />
+                    </button>
+                    <button
+                      type="button"
+                      className={iconBtn}
+                      onClick={() => {
+                        setSel(null)
+                        globeApi.current?.reset()
+                      }}
+                      aria-label="Reset view"
+                      title="Reset view"
+                    >
+                      <RotateCcw className="h-3.5 w-3.5" />
+                    </button>
+                  </div>
                 </div>
               )}
             </div>
+
+            {/* fixed-height slot: picking a country never shifts the page */}
+            {!loading && !noData && (
+              <div className="min-h-[128px] border-t p-4" aria-live="polite">
+                {cur ? (
+                  <div>
+                    <div className="flex items-start justify-between gap-3">
+                      <div className="min-w-0">
+                        <div className="truncate text-[15px] font-semibold text-foreground">
+                          <span className="mr-2">{flagOf(cur.country)}</span>
+                          {cur.name}
+                        </div>
+                        <div className="mt-0.5 flex items-center gap-1.5 text-[11.5px] text-muted-foreground">
+                          {cur.name} <ArrowRight className="h-3 w-3" /> {HOME.label}
+                          {km > 50 && <span className="opacity-70">· {number(km)} km link</span>}
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        className={iconBtn}
+                        onClick={() => setSel(null)}
+                        aria-label="Clear selection"
+                        title="Clear (Esc)"
+                      >
+                        <X className="h-3.5 w-3.5" />
+                      </button>
+                    </div>
+                    <div className="mt-3 grid grid-cols-2 gap-x-4 gap-y-3 sm:grid-cols-4">
+                      <Stat
+                        label="Events"
+                        value={number(cur.events)}
+                        sub={`${(share * 100).toFixed(share < 0.1 ? 1 : 0)}% of located`}
+                      />
+                      <Stat
+                        label="High / critical"
+                        value={number(cur.high)}
+                        sub={cur.high ? 'need attention' : 'none'}
+                      />
+                      <Stat label="Rank" value={`#${idx + 1}`} sub={`of ${located.length} countries`} />
+                      <Stat label="Distance" value={km > 50 ? `${number(km)} km` : '—'} sub="great-circle link" />
+                    </div>
+                    <div
+                      className="mt-3 h-1.5 rounded-full bg-muted"
+                      title={`${(share * 100).toFixed(1)}% of the located events`}
+                    >
+                      <div
+                        className="h-full rounded-full"
+                        style={{ width: `${Math.max(1.5, share * 100)}%`, background: look.attack }}
+                      />
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        navigate(`/events${toUrl({ ...timeOnly(filters), country: cur.country })}`)
+                      }
+                      className="mt-3 inline-flex items-center gap-1.5 text-[12.5px] font-medium text-muted-foreground transition-colors hover:text-foreground"
+                    >
+                      Show the {number(cur.events)} events from {cur.name} <ArrowRight className="h-3.5 w-3.5" />
+                    </button>
+                  </div>
+                ) : (
+                  <div className="flex h-full min-h-[96px] flex-col items-center justify-center text-center">
+                    <div className="text-[13px] font-medium text-foreground">Pick a country to zoom in on its link</div>
+                    <div className="mt-1 text-[11.5px] text-muted-foreground">
+                      {number(located.length)} countr{located.length === 1 ? 'y' : 'ies'} on the map · the thicker the
+                      link, the more it sent
+                      {unplaced > 0 && ` · ${number(unplaced)} could not be placed`}
+                    </div>
+                  </div>
+                )}
+              </div>
+            )}
           </Panel>
+
           <Panel>
             <div className="flex h-11 items-center justify-between border-b px-4 text-xs text-muted-foreground">
               <span>
@@ -182,17 +318,25 @@ export default function AttackMapPage() {
               </span>
             </div>
             <ol className="divide-y">
-              {located.slice(0, 60).map((c) => (
+              {located.map((c) => (
                 <li key={c.country}>
                   <button
                     type="button"
-                    className="flex w-full items-center justify-between gap-3 px-4 py-2 text-left text-xs hover:bg-muted/50"
-                    onClick={() => navigate(`/events${toUrl({ ...timeOnly(filters), country: c.country })}`)}
-                    title={`Show events from ${c.name}`}
+                    className={`flex w-full items-center justify-between gap-3 px-4 py-2 text-left text-xs hover:bg-muted/50 ${
+                      c.country === sel ? 'bg-muted/60' : ''
+                    }`}
+                    onClick={() => select(c.country)}
+                    title={`Focus ${c.name} on the globe`}
                   >
                     <span className="flex min-w-0 items-center gap-2">
-                      <span aria-hidden className={`size-2 shrink-0 rounded-full ${c.high > 0 ? 'bg-destructive' : 'bg-warning'}`} />
-                      <span className="truncate">{c.name}</span>
+                      <span
+                        aria-hidden
+                        className={`size-2 shrink-0 rounded-full ${c.high > 0 ? 'bg-destructive' : 'bg-warning'}`}
+                      />
+                      <span className="truncate">
+                        <span className="mr-1.5">{flagOf(c.country)}</span>
+                        {c.name}
+                      </span>
                     </span>
                     <span className="shrink-0 tabular-nums text-muted-foreground">{number(c.events)}</span>
                   </button>
