@@ -19,43 +19,20 @@ const HOME = { label: 'This network', lat: 55.68, lng: 12.57 }
 // DotGlobe draws at most 24 arcs from the hub, so keep the busiest 23 countries.
 const MAX_COUNTRIES = 23
 
-// The globe runs in WebGL and needs concrete colours, not var(--token): read the
-// live design-token values off the page so it follows the light / dark theme.
-interface Look {
-  dot: string
-  ocean: string
-  glow: string
-  attack: string
-  label: string
-}
-const FALLBACK: Look = { dot: '#7d7d87', ocean: '#1c1c1f', glow: '#6ea3f7', attack: '#e5203f', label: '#ededef' }
-
-function readLook(el: Element): Look {
-  const cs = getComputedStyle(el)
-  const v = (name: string, fb: string) => cs.getPropertyValue(name).trim() || fb
-  return {
-    dot: v('--bar', FALLBACK.dot),
-    ocean: v('--card', FALLBACK.ocean),
-    glow: v('--accent-strong', FALLBACK.glow),
-    attack: v('--critical', FALLBACK.attack),
-    label: v('--foreground', FALLBACK.label),
-  }
-}
-
-function useThemeLook(ref: React.RefObject<HTMLElement | null>): Look {
-  const [look, setLook] = useState<Look>(FALLBACK)
-  useEffect(() => {
-    const el = ref.current
-    if (!el) return
-    const update = () => setLook(readLook(el))
-    update()
-    // re-read when the theme flips (the .dark class toggles on <html>)
-    const mo = new MutationObserver(update)
-    mo.observe(document.documentElement, { attributes: true, attributeFilter: ['class'] })
-    return () => mo.disconnect()
-  }, [ref])
-  return look
-}
+// The globe is a self-contained dark "space" viewport that reads the same in
+// both app themes, so its WebGL colours are fixed rather than theme-following
+// (a light-mode white ocean or dark text labels would vanish on the dark
+// backdrop). Attack red for markers/arcs; a soft blue atmosphere.
+const GLOBE = {
+  dot: '#8b93a7', // land dots
+  ocean: '#0c1733', // the sphere
+  glow: '#4f7fe0', // atmosphere halo
+  attack: '#f43f5e', // markers + arcs
+  label: '#e4e4e7', // pin labels
+} as const
+// A lifted centre fading to near-black at the edges, so the halo radiates into
+// the backdrop instead of ending on a hard line. Fixed in both themes.
+const BACKDROP = 'radial-gradient(circle at 50% 44%, #12243f 0%, #0a1324 46%, #05080e 100%)'
 
 interface Located {
   country: string
@@ -80,9 +57,7 @@ export default function AttackMapPage() {
   const geo = useRequest(api.geo, query)
   const go = (change: Partial<Filters>) => navigate(`/map${toUrl({ ...filters, ...change })}`)
 
-  const ref = useRef<HTMLDivElement | null>(null)
   const globeApi = useRef<DotGlobeApi | null>(null)
-  const look = useThemeLook(ref)
   const [sel, setSel] = useState<string | null>(null)
 
   // Place each country at its centroid, busiest first; drop the ones we can't place.
@@ -152,10 +127,10 @@ export default function AttackMapPage() {
       ) : (
         <div className="grid items-start gap-4 xl:grid-cols-[minmax(0,1fr)_17rem]">
           <Panel className="overflow-hidden">
-            <div ref={ref} className="relative bg-[color:var(--card)]">
+            <div className="relative p-3 sm:p-4">
               <div
-                className="relative mx-auto aspect-square w-full"
-                style={{ maxWidth: 'min(100%, clamp(24rem, 70svh, 52rem))' }}
+                className="relative mx-auto aspect-square w-full overflow-hidden rounded-xl"
+                style={{ maxWidth: 'min(100%, clamp(24rem, 70svh, 52rem))', background: BACKDROP }}
               >
                 {!loading && !noData && (
                   <DotGlobe
@@ -163,15 +138,17 @@ export default function AttackMapPage() {
                     selected={idx >= 0 ? idx + 1 : -1}
                     onSelect={(i) => select(located[i - 1]?.country ?? null)}
                     apiRef={globeApi}
-                    arcs={{ mode: located.length > 0 ? 'hub' : 'off', color: look.attack, speed: 45 }}
-                    markers={{ color: look.attack, labelColor: look.label, size: 110, pulse: true, labels: true }}
+                    arcs={{ mode: located.length > 0 ? 'hub' : 'off', color: GLOBE.attack, speed: 45 }}
+                    markers={{ color: GLOBE.attack, labelColor: GLOBE.label, size: 110, pulse: true, labels: true }}
                     globe={{
-                      dotColor: look.dot,
-                      oceanColor: look.ocean,
-                      oceanOpacity: 92,
-                      glowColor: look.glow,
-                      glow: 45,
-                      size: 82,
+                      dotColor: GLOBE.dot,
+                      oceanColor: GLOBE.ocean,
+                      oceanOpacity: 96,
+                      glowColor: GLOBE.glow,
+                      // Medium halo: give the sphere room (size 68) so the glow
+                      // radiates fully into the dark backdrop without clipping.
+                      glow: 50,
+                      size: 68,
                       density: 55,
                       dotSize: 55,
                     }}
@@ -182,16 +159,16 @@ export default function AttackMapPage() {
                   />
                 )}
                 {loading && (
-                  <div className="absolute inset-0 grid place-items-center text-sm text-muted-foreground">
+                  <div className="absolute inset-0 grid place-items-center text-sm text-zinc-300">
                     Loading the map…
                   </div>
                 )}
                 {noData && (
                   <div className="absolute inset-0 grid place-items-center p-6 text-center">
                     <div className="max-w-xs">
-                      <GlobeIcon className="mx-auto mb-3 size-7 text-muted-foreground/60" aria-hidden />
-                      <div className="text-sm font-medium text-foreground">No public sources in this window</div>
-                      <p className="mt-1.5 text-[12.5px] leading-relaxed text-muted-foreground">
+                      <GlobeIcon className="mx-auto mb-3 size-7 text-zinc-500" aria-hidden />
+                      <div className="text-sm font-medium text-zinc-100">No public sources in this window</div>
+                      <p className="mt-1.5 text-[12.5px] leading-relaxed text-zinc-400">
                         The map only places addresses on the public internet. Traffic from inside the network
                         (private and link-local addresses) has no location, so it isn't shown. Try a longer time
                         range to see external sources.
@@ -202,7 +179,7 @@ export default function AttackMapPage() {
               </div>
 
               {!loading && !noData && (
-                <div className="flex items-center justify-between gap-3 px-4 pb-3">
+                <div className="mt-3 flex items-center justify-between gap-3">
                   <p className="min-w-0 text-[11.5px] text-muted-foreground">
                     Click a country · drag to turn · pinch or{' '}
                     <span className="whitespace-nowrap">Ctrl/⌘ + scroll</span> to zoom
@@ -289,7 +266,7 @@ export default function AttackMapPage() {
                     >
                       <div
                         className="h-full rounded-full"
-                        style={{ width: `${Math.max(1.5, share * 100)}%`, background: look.attack }}
+                        style={{ width: `${Math.max(1.5, share * 100)}%`, background: 'var(--critical)' }}
                       />
                     </div>
                     <button
