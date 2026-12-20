@@ -151,8 +151,9 @@ export default function AttackMapPage() {
         </Panel>
       ) : (
         <div className="grid items-start gap-4 xl:grid-cols-[minmax(0,1fr)_17rem]">
-          <Panel className="overflow-hidden">
-            <div ref={ref} className="relative bg-[color:var(--card)]">
+          <div className="grid content-start gap-4">
+            <Panel className="overflow-hidden">
+              <div ref={ref} className="relative bg-[color:var(--card)]">
               {/* No clip: the globe's canvas is larger than its slot (inset
                   -25%) and overflows onto the surrounding card, which is the same
                   colour as the ocean. The round glow fades out over that card
@@ -249,11 +250,15 @@ export default function AttackMapPage() {
                   </div>
                 </div>
               )}
-            </div>
+              </div>
+            </Panel>
 
-            {/* fixed-height slot: picking a country never shifts the page */}
+            {/* The detail card is its own panel below the globe, so the glow —
+                which bleeds to the globe panel's edges — never spills into it.
+                A fixed min height keeps picking a country from shifting things. */}
             {!loading && !noData && (
-              <div className="min-h-[128px] border-t p-4" aria-live="polite">
+              <Panel>
+                <div className="min-h-[128px] p-4" aria-live="polite">
                 {cur ? (
                   <div>
                     <div className="flex items-start justify-between gap-3">
@@ -320,9 +325,10 @@ export default function AttackMapPage() {
                     </div>
                   </div>
                 )}
-              </div>
+                </div>
+              </Panel>
             )}
-          </Panel>
+          </div>
 
           <Panel>
             <div className="flex h-11 items-center justify-between border-b px-4 text-xs text-muted-foreground">
