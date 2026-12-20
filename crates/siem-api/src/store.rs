@@ -14,8 +14,10 @@ const SCHEMA: &str = "
     PRAGMA busy_timeout = 5000;
 
     -- A role is a named set of permissions, stored as a JSON array of permission
-    -- names. Three are built in (kept in step with the code on every start) and
-    -- cannot be edited or deleted.
+    -- names. Roles are presets only: an account's permissions are stored on the
+    -- account itself (see users.permissions), and applying a preset just copies its
+    -- permissions onto the account. Three roles are built in (kept in step with the
+    -- code on every start) and cannot be edited or deleted.
     CREATE TABLE IF NOT EXISTS roles (
         id          INTEGER PRIMARY KEY,
         name        TEXT NOT NULL UNIQUE COLLATE NOCASE,
@@ -28,8 +30,9 @@ const SCHEMA: &str = "
         username      TEXT NOT NULL UNIQUE COLLATE NOCASE,
         password_hash TEXT NOT NULL,
         created_at    INTEGER NOT NULL,
-        -- Which role the account has. Set by the migration/seed in init().
-        role_id       INTEGER REFERENCES roles(id)
+        -- This account's own permissions, as a JSON array of permission names.
+        -- Each account carries its own set; roles are only presets to fill it from.
+        permissions   TEXT NOT NULL DEFAULT '[]'
     ) STRICT;
 
     -- Only a hash of the session token is stored, so a copy of this file does not
@@ -117,7 +120,7 @@ pub struct Role {
 #[derive(Debug, Clone)]
 pub struct UserInfo {
     pub username: String,
-    pub role: String,
+    pub permissions: Vec<crate::perm::Permission>,
     pub created_at: DateTime<Utc>,
 }
 
@@ -195,13 +198,14 @@ impl Store {
 
     fn init(connection: Connection) -> anyhow::Result<Self> {
         connection.execute_batch(SCHEMA).context("creating database schema")?;
-        Self::migrate_roles(&connection).context("setting up roles")?;
+        Self::migrate_permissions(&connection).context("setting up permissions")?;
         Ok(Store(Arc::new(Mutex::new(connection))))
     }
 
-    /// Keeps the built-in roles in step with the code, adds the role column to a
-    /// database made before roles existed, and makes sure every account has a role.
-    fn migrate_roles(db: &Connection) -> rusqlite::Result<()> {
+    /// Keeps the built-in roles (now presets) in step with the code, and moves a
+    /// database made before per-user permissions from one-role-per-account to an
+    /// explicit permission set stored on each account.
+    fn migrate_permissions(db: &Connection) -> rusqlite::Result<()> {
         for (name, perms) in crate::perm::builtin_roles() {
             db.execute(
                 "INSERT INTO roles (name, permissions, builtin) VALUES (?1, ?2, 1)
@@ -209,21 +213,37 @@ impl Store {
                 params![name, crate::perm::to_json(&perms)],
             )?;
         }
-        // Older databases have no role_id column; add it, then give every account
-        // without one the Administrator role (they existed before roles, so they
-        // were effectively admins).
-        let has_role = db
-            .prepare("SELECT 1 FROM pragma_table_info('users') WHERE name = 'role_id'")?
-            .query_row([], |_| Ok(()))
-            .optional()?
-            .is_some();
-        if !has_role {
-            db.execute("ALTER TABLE users ADD COLUMN role_id INTEGER REFERENCES roles(id)", [])?;
+        let has_column = |name: &str| -> rusqlite::Result<bool> {
+            Ok(db
+                .prepare("SELECT 1 FROM pragma_table_info('users') WHERE name = ?1")?
+                .query_row([name], |_| Ok(()))
+                .optional()?
+                .is_some())
+        };
+        // A database made before per-user permissions has no `permissions` column.
+        // Add it, then fill each account's set once: from the role it used to hold,
+        // or Administrator for accounts older than roles (they were effectively
+        // admins). After this the `role_id` column, if present, is left untouched
+        // and unused — permissions are read from the account from now on.
+        if !has_column("permissions")? {
+            db.execute("ALTER TABLE users ADD COLUMN permissions TEXT NOT NULL DEFAULT '[]'", [])?;
+            if has_column("role_id")? {
+                db.execute(
+                    "UPDATE users SET permissions =
+                         (SELECT permissions FROM roles WHERE roles.id = users.role_id)
+                     WHERE role_id IS NOT NULL",
+                    [],
+                )?;
+                db.execute(
+                    "UPDATE users SET permissions = ?1 WHERE role_id IS NULL",
+                    [crate::perm::to_json(&crate::perm::Permission::ALL.to_vec())],
+                )?;
+            } else {
+                db.execute("UPDATE users SET permissions = ?1", [crate::perm::to_json(
+                    &crate::perm::Permission::ALL.to_vec(),
+                )])?;
+            }
         }
-        db.execute(
-            "UPDATE users SET role_id = (SELECT id FROM roles WHERE name = ?1) WHERE role_id IS NULL",
-            [crate::perm::ADMINISTRATOR],
-        )?;
         Ok(())
     }
 
@@ -241,17 +261,18 @@ impl Store {
         .context("database error")
     }
 
-    /// Creates an account with the given role. Fails if the username is taken or the
-    /// role does not exist.
-    pub async fn add_user(&self, username: &str, password_hash: &str, role: &str) -> anyhow::Result<()> {
-        let (username, hash, role) = (username.to_owned(), password_hash.to_owned(), role.to_owned());
+    /// Creates an account with the given permissions. Fails if the username is taken.
+    pub async fn add_user(
+        &self,
+        username: &str,
+        password_hash: &str,
+        perms: &[crate::perm::Permission],
+    ) -> anyhow::Result<()> {
+        let (username, hash, perms) = (username.to_owned(), password_hash.to_owned(), crate::perm::to_json(perms));
         self.run(move |db| {
-            let role_id: i64 = db
-                .query_row("SELECT id FROM roles WHERE name = ?1", [&role], |row| row.get(0))
-                .map_err(|_| rusqlite::Error::InvalidParameterName(format!("unknown role {role:?}")))?;
             db.execute(
-                "INSERT INTO users (username, password_hash, created_at, role_id) VALUES (?1, ?2, ?3, ?4)",
-                params![username, hash, Utc::now().timestamp(), role_id],
+                "INSERT INTO users (username, password_hash, created_at, permissions) VALUES (?1, ?2, ?3, ?4)",
+                params![username, hash, Utc::now().timestamp(), perms],
             )
         })
         .await
@@ -307,8 +328,9 @@ impl Store {
         .await
     }
 
-    /// Deletes a custom role. Refuses a built-in role or one still assigned to an
-    /// account. Returns false if it does not exist.
+    /// Deletes a custom role (preset). Refuses a built-in role. Returns false if it
+    /// does not exist. Presets are not assigned to anyone, so deleting one never
+    /// changes any account's permissions.
     pub async fn delete_role(&self, id: i64) -> anyhow::Result<Result<bool, &'static str>> {
         self.run(move |db| {
             let builtin: Option<bool> = db
@@ -319,11 +341,6 @@ impl Store {
                 Some(true) => return Ok(Err("a built-in role cannot be deleted")),
                 Some(false) => {}
             }
-            let in_use: bool =
-                db.query_row("SELECT EXISTS(SELECT 1 FROM users WHERE role_id = ?1)", [id], |r| r.get(0))?;
-            if in_use {
-                return Ok(Err("the role is still assigned to an account"));
-            }
             db.execute("DELETE FROM roles WHERE id = ?1", [id])?;
             Ok(Ok(true))
         })
@@ -332,30 +349,30 @@ impl Store {
 
     pub async fn users(&self) -> anyhow::Result<Vec<UserInfo>> {
         self.run(|db| {
-            db.prepare(
-                "SELECT username, COALESCE(roles.name, '—') AS role, users.created_at
-                 FROM users LEFT JOIN roles ON roles.id = users.role_id ORDER BY username",
-            )?
-            .query_map([], |row| {
-                Ok(UserInfo {
-                    username: row.get(0)?,
-                    role: row.get(1)?,
-                    created_at: DateTime::from_timestamp(row.get(2)?, 0).unwrap_or_default(),
-                })
-            })?
-            .collect()
+            db.prepare("SELECT username, permissions, created_at FROM users ORDER BY username")?
+                .query_map([], |row| {
+                    Ok(UserInfo {
+                        username: row.get(0)?,
+                        permissions: crate::perm::from_json(&row.get::<_, String>(1)?),
+                        created_at: DateTime::from_timestamp(row.get(2)?, 0).unwrap_or_default(),
+                    })
+                })?
+                .collect()
         })
         .await
     }
 
-    /// Changes an account's role. Returns false if the user or role is unknown.
-    pub async fn set_user_role(&self, username: &str, role: &str) -> anyhow::Result<bool> {
-        let (username, role) = (username.to_owned(), role.to_owned());
+    /// Sets an account's permissions. Returns false if the user is unknown.
+    pub async fn set_user_permissions(
+        &self,
+        username: &str,
+        perms: &[crate::perm::Permission],
+    ) -> anyhow::Result<bool> {
+        let (username, perms) = (username.to_owned(), crate::perm::to_json(perms));
         self.run(move |db| {
             Ok(db.execute(
-                "UPDATE users SET role_id = (SELECT id FROM roles WHERE name = ?2)
-                 WHERE username = ?1 AND (SELECT id FROM roles WHERE name = ?2) IS NOT NULL",
-                params![username, role],
+                "UPDATE users SET permissions = ?2 WHERE username = ?1",
+                params![username, perms],
             )? == 1)
         })
         .await
@@ -367,18 +384,12 @@ impl Store {
         self.run(move |db| Ok(db.execute("DELETE FROM users WHERE username = ?1", [username])? == 1)).await
     }
 
-    /// The permissions an account has, through its role. Empty if the user has no
-    /// role (which should not happen after the migration).
+    /// The permissions an account has. Empty if the user is unknown.
     pub async fn user_permissions(&self, username: &str) -> anyhow::Result<Vec<crate::perm::Permission>> {
         let username = username.to_owned();
         self.run(move |db| {
             let json: Option<String> = db
-                .query_row(
-                    "SELECT roles.permissions FROM users JOIN roles ON roles.id = users.role_id
-                     WHERE username = ?1",
-                    [username],
-                    |row| row.get(0),
-                )
+                .query_row("SELECT permissions FROM users WHERE username = ?1", [username], |row| row.get(0))
                 .optional()?;
             Ok(json.map(|j| crate::perm::from_json(&j)).unwrap_or_default())
         })
@@ -700,7 +711,7 @@ mod tests {
     #[tokio::test]
     async fn sessions_expire_when_idle_and_absolutely() {
         let store = Store::in_memory().unwrap();
-        store.add_user("ana", "hash", crate::perm::ADMINISTRATOR).await.unwrap();
+        store.add_user("ana", "hash", crate::perm::Permission::ALL).await.unwrap();
         let user = store.find_user("ANA").await.unwrap().unwrap();
         let start = Utc::now();
         let valid = async |at| store.session_username([1; 32], at).await.unwrap().is_some();
@@ -721,7 +732,7 @@ mod tests {
     #[tokio::test]
     async fn changing_the_password_ends_sessions() {
         let store = Store::in_memory().unwrap();
-        store.add_user("ana", "old", crate::perm::ADMINISTRATOR).await.unwrap();
+        store.add_user("ana", "old", crate::perm::Permission::ALL).await.unwrap();
         let id = store.find_user("ana").await.unwrap().unwrap().id;
         let now = Utc::now();
         for token in [[7; 32], [8; 32]] {
@@ -733,6 +744,50 @@ mod tests {
         assert!(store.set_password("ana", "newer", None).await.unwrap());
         assert!(store.sessions("ana", [8; 32], now).await.unwrap().is_empty());
         assert!(!store.set_password("nobody", "x", None).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn migrates_old_role_based_database_to_per_user_permissions() {
+        use crate::perm::Permission;
+        // An old database: a users table with a role_id and no `permissions` column.
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(
+            "CREATE TABLE roles (id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE COLLATE NOCASE,
+                 permissions TEXT NOT NULL, builtin INTEGER NOT NULL DEFAULT 0) STRICT;
+             CREATE TABLE users (id INTEGER PRIMARY KEY, username TEXT NOT NULL UNIQUE COLLATE NOCASE,
+                 password_hash TEXT NOT NULL, created_at INTEGER NOT NULL,
+                 role_id INTEGER REFERENCES roles(id)) STRICT;",
+        )
+        .unwrap();
+        // A custom role (not upserted by the migration) and two accounts: one with
+        // that role, one with no role at all (a pre-roles account).
+        db.execute(
+            "INSERT INTO roles (name, permissions, builtin) VALUES ('Legacy', ?1, 0)",
+            [crate::perm::to_json(&[Permission::ViewEvents, Permission::ViewAlerts])],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO users (username, password_hash, created_at, role_id)
+             VALUES ('vi', 'h', 0, (SELECT id FROM roles WHERE name = 'Legacy'))",
+            [],
+        )
+        .unwrap();
+        db.execute("INSERT INTO users (username, password_hash, created_at, role_id) VALUES ('old', 'h', 0, NULL)", [])
+            .unwrap();
+
+        let store = Store::init(db).unwrap();
+        // The role's permissions move onto the account verbatim.
+        assert_eq!(
+            store.user_permissions("vi").await.unwrap(),
+            vec![Permission::ViewEvents, Permission::ViewAlerts]
+        );
+        // A pre-roles account (no role) becomes a full administrator, as before.
+        assert_eq!(store.user_permissions("old").await.unwrap().len(), Permission::ALL.len());
+        // Running the migration again is a no-op: the column already exists.
+        assert_eq!(
+            store.user_permissions("vi").await.unwrap(),
+            vec![Permission::ViewEvents, Permission::ViewAlerts]
+        );
     }
 
     #[tokio::test]

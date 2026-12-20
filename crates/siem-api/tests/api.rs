@@ -115,7 +115,7 @@ async fn build(
     };
     let clickhouse = ClickHouse::new(&config, Duration::from_secs(5)).unwrap();
     let store = Store::in_memory().unwrap();
-    store.add_user("ana", &hash_password(PASSWORD).unwrap(), siem_api::perm::ADMINISTRATOR).await.unwrap();
+    store.add_user("ana", &hash_password(PASSWORD).unwrap(), siem_api::perm::Permission::ALL).await.unwrap();
     let app = router(AppState::new(store.clone(), clickhouse, trusted_proxies, agents).unwrap(), dir.path())
         .layer(MockConnectInfo(SocketAddr::from(([10, 0, 0, 7], 1234))));
     Api { app, store, queries, _dir: dir }
@@ -625,13 +625,21 @@ async fn installers_contain_the_agent_the_ca_and_a_certified_address() {
 async fn permissions_gate_endpoints_and_management() {
     use siem_api::perm::Permission;
     let api = api().await;
-    // ana is admin; make a read-only viewer and an analyst.
+    // ana is admin; make a read-only viewer and an analyst, with per-account
+    // permissions. (ReadOnly is created as a preset too, used later in the test.)
+    let analyst_perms = [
+        Permission::ViewEvents,
+        Permission::ViewAlerts,
+        Permission::HandleAlerts,
+        Permission::ViewDevices,
+        Permission::ViewAudit,
+    ];
     api.store.create_role("ReadOnly", &[Permission::ViewEvents]).await.unwrap();
-    api.store.add_user("view", &hash_password("correct horse 2").unwrap(), "ReadOnly").await.unwrap();
     api.store
-        .add_user("ally", &hash_password("correct horse 3").unwrap(), siem_api::perm::ANALYST)
+        .add_user("view", &hash_password("correct horse 2").unwrap(), &[Permission::ViewEvents])
         .await
         .unwrap();
+    api.store.add_user("ally", &hash_password("correct horse 3").unwrap(), &analyst_perms).await.unwrap();
     let admin = api.session().await;
     let viewer = api.session_as("view", "correct horse 2").await;
     let analyst = api.session_as("ally", "correct horse 3").await;
@@ -657,22 +665,27 @@ async fn permissions_gate_endpoints_and_management() {
         api.post(
             "/api/admin/users",
             &admin,
-            json!({ "username": "nnew", "password": "correct horse 4", "role": "Viewer" })
+            json!({ "username": "nnew", "password": "correct horse 4",
+                    "permissions": ["view_events", "view_alerts", "view_devices"] })
         )
         .await
         .status(),
         StatusCode::CREATED
     );
     assert_eq!(
-        api.patch(&format!("/api/admin/users/{}", "view"), &admin, json!({ "role": "Analyst" }))
-            .await
-            .status(),
+        api.patch(
+            &format!("/api/admin/users/{}", "view"),
+            &admin,
+            json!({ "permissions": ["view_events", "view_alerts", "handle_alerts"] })
+        )
+        .await
+        .status(),
         StatusCode::NO_CONTENT
     );
     assert_eq!(
-        api.patch("/api/admin/users/ana", &admin, json!({ "role": "Viewer" })).await.status(),
+        api.patch("/api/admin/users/ana", &admin, json!({ "permissions": ["view_events"] })).await.status(),
         StatusCode::BAD_REQUEST,
-        "no changing your own role"
+        "no changing your own permissions"
     );
     assert_eq!(
         api.delete("/api/admin/users/ana", &admin).await.status(),
@@ -686,7 +699,7 @@ async fn permissions_gate_endpoints_and_management() {
         api.post(
             "/api/admin/users",
             &analyst,
-            json!({ "username": "x", "password": "correct horse 9", "role": "Viewer" })
+            json!({ "username": "x", "password": "correct horse 9", "permissions": ["view_events"] })
         )
         .await
         .status(),
@@ -701,7 +714,7 @@ async fn permissions_gate_endpoints_and_management() {
         StatusCode::BAD_REQUEST
     );
     let ro_id = api.store.roles().await.unwrap().into_iter().find(|r| r.name == "ReadOnly").unwrap().id;
-    // ReadOnly is still assigned (to nobody now — view moved to Analyst, nnew deleted), so deletable.
+    // Presets are never "assigned" to anyone, so a custom one deletes freely.
     assert_eq!(
         api.delete(&format!("/api/admin/roles/{ro_id}"), &admin).await.status(),
         StatusCode::NO_CONTENT

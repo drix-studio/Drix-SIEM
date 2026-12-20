@@ -81,7 +81,10 @@ pub fn router(state: Arc<AppState>, web_dir: &Path) -> Router {
         .route("/agent/certs/{serial}/revoke", post(agents::revoke))
         .route("/admin", get(users::overview))
         .route("/admin/users", post(users::create_user))
-        .route("/admin/users/{username}", axum::routing::patch(users::set_role).delete(users::delete_user))
+        .route(
+            "/admin/users/{username}",
+            axum::routing::patch(users::set_permissions).delete(users::delete_user),
+        )
         .route("/admin/roles", post(users::create_role))
         .route("/admin/roles/{id}", axum::routing::patch(users::update_role).delete(users::delete_role))
         .route("/events", get(search::search))

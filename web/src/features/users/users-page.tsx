@@ -1,164 +1,313 @@
-import { PlusIcon, RotateCwIcon, Trash2Icon } from 'lucide-react'
+import { RotateCwIcon, ShieldIcon, Trash2Icon, UserPlusIcon } from 'lucide-react'
 import { type FormEvent, useState } from 'react'
 import { toast } from 'sonner'
+import { ConfirmDialog } from '@/components/confirm-dialog'
 import { PageHeader } from '@/components/page-header'
 import { Panel } from '@/components/panel'
-import { ErrorState, RowsSkeleton } from '@/components/states'
+import { EmptyState, ErrorState, RowsSkeleton } from '@/components/states'
+import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog'
 import { Field, FieldError, FieldLabel } from '@/components/ui/field'
 import { Input } from '@/components/ui/input'
-import {
-  DropdownMenu,
-  DropdownMenuContent,
-  DropdownMenuRadioGroup,
-  DropdownMenuRadioItem,
-  DropdownMenuTrigger,
-} from '@/components/ui/dropdown-menu'
-import { type AdminOverview, type AdminRole, type Permission, api, errorText } from '@/lib/api'
+import { type AdminOverview, type AdminUser, type Permission, api, errorText } from '@/lib/api'
 import { full } from '@/lib/format'
 import { useRequest } from '@/lib/use-request'
+import { cn } from '@/lib/utils'
+
+type PermCatalog = AdminOverview['permissions']
+
+const SHORT: Record<Permission, string> = {
+  view_events: 'Events',
+  view_alerts: 'Alerts',
+  handle_alerts: 'Handle alerts',
+  view_devices: 'Devices',
+  manage_devices: 'Manage devices',
+  view_audit: 'Audit log',
+  manage_users: 'Users',
+  manage_settings: 'Settings',
+}
+const ELEVATED: Permission[] = ['manage_users', 'manage_settings', 'manage_devices']
+const GROUPS: { title: string; names: Permission[] }[] = [
+  { title: 'Monitoring', names: ['view_events', 'view_alerts', 'handle_alerts'] },
+  { title: 'Infrastructure', names: ['view_devices', 'manage_devices'] },
+  { title: 'Administration', names: ['view_audit', 'manage_users', 'manage_settings'] },
+]
+
+const sameSet = (a: Permission[], b: Permission[]) => a.length === b.length && a.every((p) => b.includes(p))
+const initials = (name: string) => name.replace(/[^a-z0-9]/gi, '').slice(0, 2).toUpperCase() || '?'
+
+function grouped(all: PermCatalog) {
+  const known = GROUPS.flatMap((g) => g.names)
+  return [
+    ...GROUPS.map((g) => ({ title: g.title, names: g.names.filter((n) => all.some((p) => p.name === n)) })),
+    { title: 'Other', names: all.map((p) => p.name).filter((n) => !known.includes(n)) },
+  ].filter((g) => g.names.length > 0)
+}
 
 export default function UsersPage() {
   const [query, setQuery] = useState(() => new URLSearchParams())
   const reload = () => setQuery(new URLSearchParams())
   const { data, error, loading } = useRequest(api.admin, query)
+  const [picked, setPicked] = useState<string | null>(null)
+  const [adding, setAdding] = useState(false)
+
+  const users = data?.users ?? []
+  const current = users.find((u) => u.username === picked) ?? users[0] ?? null
+
   return (
     <>
-      <PageHeader title="Users & roles">
+      <PageHeader title="Users & permissions">
         <Button variant="outline" size="icon" aria-label="Refresh" disabled={loading} onClick={reload}>
           <RotateCwIcon aria-hidden className={loading ? 'animate-spin' : ''} />
         </Button>
       </PageHeader>
-      <p className="text-muted-foreground">
-        Each account has one role; a role is a set of permissions. Changes take effect on the person's next request.
-      </p>
+
       {error ? (
         <ErrorState message={error} onRetry={reload} />
       ) : !data ? (
         <RowsSkeleton rows={6} />
       ) : (
-        <div className="grid max-w-4xl gap-8">
-          <Users data={data} onChange={reload} />
-          <Roles data={data} onChange={reload} />
+        <div className="grid items-start gap-5 lg:grid-cols-[19rem_minmax(0,1fr)]">
+          {/* master: the account list */}
+          <Panel className="overflow-hidden">
+            <div className="flex h-11 items-center justify-between gap-2 border-b px-3">
+              <span className="text-xs text-muted-foreground">
+                {users.length} {users.length === 1 ? 'account' : 'accounts'}
+              </span>
+              <Button size="sm" className="h-7" onClick={() => setAdding(true)}>
+                <UserPlusIcon aria-hidden /> Add
+              </Button>
+            </div>
+            <ul className="max-h-[70vh] overflow-y-auto">
+              {users.map((u) => {
+                const active = current?.username === u.username
+                const admin = u.permissions.includes('manage_users')
+                return (
+                  <li key={u.username}>
+                    <button
+                      type="button"
+                      onClick={() => setPicked(u.username)}
+                      className={cn(
+                        'flex w-full items-center gap-3 border-l-2 px-3.5 py-3 text-left transition-colors',
+                        active ? 'border-[var(--accent-strong)] bg-muted/60' : 'border-transparent hover:bg-muted/40',
+                      )}
+                    >
+                      <span
+                        aria-hidden
+                        className="grid size-8 shrink-0 place-items-center rounded-full bg-[color:var(--bar)] font-mono text-[11px] font-semibold"
+                      >
+                        {initials(u.username)}
+                      </span>
+                      <span className="min-w-0 flex-1">
+                        <span className="flex items-center gap-1.5">
+                          <span className="truncate text-sm font-medium">{u.username}</span>
+                          {u.you && <span className="text-[11px] text-muted-foreground">you</span>}
+                        </span>
+                        <span className="block truncate text-[11px] text-muted-foreground">
+                          {u.permissions.length === 0 ? 'No access' : `${u.permissions.length} permissions`}
+                        </span>
+                      </span>
+                      {admin && <ShieldIcon aria-hidden className="size-3.5 shrink-0 text-muted-foreground" />}
+                    </button>
+                  </li>
+                )
+              })}
+            </ul>
+          </Panel>
+
+          {/* detail: the selected account */}
+          {current ? (
+            <AccountDetail key={current.username} user={current} data={data} onChange={reload} />
+          ) : (
+            <Panel className="p-10">
+              <EmptyState icon={UserPlusIcon} title="No accounts yet">
+                Add the first account to get started.
+              </EmptyState>
+            </Panel>
+          )}
         </div>
       )}
+      <AddUser open={adding} onOpenChange={setAdding} data={data ?? { users: [], roles: [], permissions: [] }} onDone={reload} />
     </>
   )
 }
 
-function Users({ data, onChange }: { data: AdminOverview; onChange: () => void }) {
-  const [adding, setAdding] = useState(false)
-  const act = async (run: Promise<unknown>, ok: string) => {
-    try {
-      await run
-      toast.success(ok)
-      onChange()
-    } catch (e) {
-      toast.error(errorText(e))
-    }
-  }
+function PermissionList({
+  all,
+  value,
+  onToggle,
+  disabled,
+}: {
+  all: PermCatalog
+  value: Permission[]
+  onToggle: (p: Permission) => void
+  disabled?: boolean
+}) {
+  const label = (name: Permission) => all.find((p) => p.name === name)?.label ?? name
   return (
-    <section className="grid gap-3">
-      <div className="flex items-center justify-between">
-        <h2 className="font-medium">Accounts</h2>
-        <Button size="sm" onClick={() => setAdding(true)}>
-          <PlusIcon aria-hidden /> Add account
-        </Button>
-      </div>
-      <Panel>
-        <ul className="divide-y text-xs">
-          {data.users.map((u) => (
-            <li key={u.username} className="flex flex-wrap items-center gap-x-4 gap-y-2 px-4 py-3">
-              <div className="min-w-0 flex-1">
-                <span className="font-medium">{u.username}</span>
-                {u.you && <span className="ml-2 text-muted-foreground">(you)</span>}
-                <span className="block text-muted-foreground">Added {full(u.created_at)}</span>
-              </div>
-              {/* You cannot change your own role or delete yourself — the API refuses it too. */}
-              <RolePicker
-                value={u.role}
-                roles={data.roles}
-                disabled={u.you}
-                onChange={(role) => act(api.setUserRole(u.username, role), `${u.username} is now ${role}`)}
-              />
-              <Button
-                variant="ghost"
-                size="icon"
-                aria-label={`Delete ${u.username}`}
-                disabled={u.you}
-                onClick={() => {
-                  if (confirm(`Delete the account ${u.username}? This cannot be undone.`))
-                    act(api.deleteUser(u.username), `${u.username} deleted`)
-                }}
-              >
-                <Trash2Icon aria-hidden className="text-muted-foreground" />
-              </Button>
-            </li>
-          ))}
-        </ul>
-      </Panel>
-      <AddUser open={adding} onOpenChange={setAdding} roles={data.roles} onDone={onChange} />
-    </section>
+    <div className="grid gap-6">
+      {grouped(all).map((g) => (
+        <div key={g.title} className="grid gap-2">
+          <div className="text-[11px] font-semibold uppercase tracking-wide text-muted-foreground">{g.title}</div>
+          <div className="overflow-hidden rounded-lg border">
+            {g.names.map((name, i) => {
+              const on = value.includes(name)
+              return (
+                <label
+                  key={name}
+                  className={cn(
+                    'flex cursor-pointer items-center gap-3 px-3.5 py-3',
+                    i > 0 && 'border-t',
+                    on ? 'bg-[color:var(--accent-strong)]/5' : 'bg-card',
+                    disabled && 'cursor-not-allowed opacity-70',
+                  )}
+                >
+                  <span className="min-w-0 flex-1">
+                    <span className="flex items-center gap-1.5 text-xs font-medium">
+                      {SHORT[name]}
+                      {ELEVATED.includes(name) && <ShieldIcon aria-hidden className="size-3 text-muted-foreground" />}
+                    </span>
+                    <span className="block text-[11px] text-muted-foreground">{label(name)}</span>
+                  </span>
+                  <input
+                    type="checkbox"
+                    disabled={disabled}
+                    className="size-4 shrink-0 rounded border-input accent-[var(--accent-strong)]"
+                    checked={on}
+                    onChange={() => onToggle(name)}
+                  />
+                </label>
+              )
+            })}
+          </div>
+        </div>
+      ))}
+    </div>
   )
 }
 
-function RolePicker({
-  value,
-  roles,
-  disabled,
-  onChange,
-}: {
-  value: string
-  roles: AdminRole[]
-  disabled?: boolean
-  onChange: (role: string) => void
-}) {
+function AccountDetail({ user, data, onChange }: { user: AdminUser; data: AdminOverview; onChange: () => void }) {
+  const [perms, setPerms] = useState<Permission[]>(user.permissions)
+  const [busy, setBusy] = useState(false)
+  const [confirmDel, setConfirmDel] = useState(false)
+  const [delBusy, setDelBusy] = useState(false)
+  const toggle = (p: Permission) => setPerms((prev) => (prev.includes(p) ? prev.filter((x) => x !== p) : [...prev, p]))
+  const dirty = !sameSet(perms, user.permissions)
+
+  const save = async () => {
+    setBusy(true)
+    try {
+      await api.setUserPermissions(user.username, perms)
+      toast.success(`Saved ${user.username}'s permissions`)
+      onChange()
+    } catch (e) {
+      toast.error(errorText(e))
+    } finally {
+      setBusy(false)
+    }
+  }
+  const remove = async () => {
+    setDelBusy(true)
+    try {
+      await api.deleteUser(user.username)
+      toast.success(`${user.username} deleted`)
+      setConfirmDel(false)
+      onChange()
+    } catch (e) {
+      toast.error(errorText(e))
+    } finally {
+      setDelBusy(false)
+    }
+  }
+
   return (
-    <DropdownMenu>
-      <DropdownMenuTrigger asChild>
-        <Button variant="outline" size="sm" disabled={disabled} className="w-40 justify-between">
-          {value}
+    <Panel className="p-0">
+      <div className="flex flex-wrap items-center gap-4 border-b p-5">
+        <span
+          aria-hidden
+          className="grid size-11 shrink-0 place-items-center rounded-full bg-[color:var(--bar)] font-mono text-sm font-semibold"
+        >
+          {initials(user.username)}
+        </span>
+        <div className="min-w-0 flex-1">
+          <div className="flex items-center gap-2">
+            <h2 className="truncate text-base font-semibold">{user.username}</h2>
+            {user.you && <Badge variant="secondary">you</Badge>}
+          </div>
+          <p className="text-xs text-muted-foreground">Added {full(user.created_at)}</p>
+        </div>
+        <Button variant="ghost" size="sm" className="text-destructive" disabled={user.you} onClick={() => setConfirmDel(true)}>
+          <Trash2Icon aria-hidden /> Delete
         </Button>
-      </DropdownMenuTrigger>
-      <DropdownMenuContent align="end">
-        <DropdownMenuRadioGroup value={value} onValueChange={onChange}>
-          {roles.map((r) => (
-            <DropdownMenuRadioItem key={r.id} value={r.name}>
-              {r.name}
-            </DropdownMenuRadioItem>
-          ))}
-        </DropdownMenuRadioGroup>
-      </DropdownMenuContent>
-    </DropdownMenu>
+      </div>
+      <ConfirmDialog
+        open={confirmDel}
+        onOpenChange={setConfirmDel}
+        title={`Delete ${user.username}?`}
+        description="This permanently removes the account and ends all its sessions. This cannot be undone."
+        confirmLabel="Delete account"
+        destructive
+        busy={delBusy}
+        onConfirm={remove}
+      />
+
+      <div className="p-5">
+        <h3 className="mb-4 text-sm font-medium">Permissions</h3>
+
+        {user.you && (
+          <p className="mb-4 rounded-md border border-dashed px-3 py-2.5 text-xs text-muted-foreground">
+            You can't change your own permissions. Ask another administrator.
+          </p>
+        )}
+
+        <PermissionList all={data.permissions} value={perms} onToggle={toggle} disabled={user.you} />
+
+        {!user.you && (
+          <div className="mt-5 flex items-center gap-2">
+            <Button size="sm" disabled={busy || !dirty} onClick={save}>
+              {busy ? 'Saving…' : 'Save changes'}
+            </Button>
+            <Button size="sm" variant="ghost" disabled={busy || !dirty} onClick={() => setPerms(user.permissions)}>
+              Reset
+            </Button>
+            <span className="ml-auto text-xs text-muted-foreground">
+              {perms.length} of {data.permissions.length} selected
+            </span>
+          </div>
+        )}
+      </div>
+    </Panel>
   )
 }
 
 function AddUser({
   open,
   onOpenChange,
-  roles,
+  data,
   onDone,
 }: {
   open: boolean
   onOpenChange: (o: boolean) => void
-  roles: AdminRole[]
+  data: AdminOverview
   onDone: () => void
 }) {
   const [username, setUsername] = useState('')
   const [password, setPassword] = useState('')
-  const [role, setRole] = useState(roles[roles.length - 1]?.name ?? '')
+  const [perms, setPerms] = useState<Permission[]>([])
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
+  const toggle = (p: Permission) => setPerms((prev) => (prev.includes(p) ? prev.filter((x) => x !== p) : [...prev, p]))
   const submit = async (e: FormEvent) => {
     e.preventDefault()
     setBusy(true)
     setError('')
     try {
-      await api.createUser(username.trim(), password, role)
+      await api.createUser(username.trim(), password, perms)
       toast.success(`Account ${username.trim()} created`)
       setUsername('')
       setPassword('')
+      setPerms([])
       onOpenChange(false)
       onDone()
     } catch (err) {
@@ -169,25 +318,27 @@ function AddUser({
   }
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="sm:max-w-md">
+      <DialogContent className="max-h-[88vh] overflow-y-auto sm:max-w-lg">
         <DialogHeader>
           <DialogTitle>Add an account</DialogTitle>
-          <DialogDescription>They sign in with this username and password; they can change the password later.</DialogDescription>
+          <DialogDescription>They sign in with this username and password, and can change it later.</DialogDescription>
         </DialogHeader>
-        <form onSubmit={submit} className="grid gap-4">
-          <Field>
-            <FieldLabel htmlFor="new-username">Username</FieldLabel>
-            <Input id="new-username" value={username} autoCapitalize="none" autoComplete="off" onChange={(e) => setUsername(e.target.value)} required />
-          </Field>
-          <Field>
-            <FieldLabel htmlFor="new-password">Password</FieldLabel>
-            <Input id="new-password" type="password" value={password} autoComplete="new-password" onChange={(e) => setPassword(e.target.value)} required />
-            <p className="text-xs text-muted-foreground">At least 12 characters.</p>
-          </Field>
-          <Field>
-            <FieldLabel>Role</FieldLabel>
-            <RolePicker value={role} roles={roles} onChange={setRole} />
-          </Field>
+        <form onSubmit={submit} className="grid gap-5">
+          <div className="grid gap-4 sm:grid-cols-2">
+            <Field>
+              <FieldLabel htmlFor="new-username">Username</FieldLabel>
+              <Input id="new-username" value={username} autoCapitalize="none" autoComplete="off" onChange={(e) => setUsername(e.target.value)} required />
+            </Field>
+            <Field>
+              <FieldLabel htmlFor="new-password">Password</FieldLabel>
+              <Input id="new-password" type="password" value={password} autoComplete="new-password" onChange={(e) => setPassword(e.target.value)} required />
+              <p className="text-xs text-muted-foreground">At least 12 characters.</p>
+            </Field>
+          </div>
+          <div className="grid gap-3">
+            <FieldLabel>Permissions</FieldLabel>
+            <PermissionList all={data.permissions} value={perms} onToggle={toggle} />
+          </div>
           <FieldError errors={error ? [{ message: error }] : []} />
           <DialogFooter>
             <Button type="submit" disabled={busy}>
@@ -197,151 +348,5 @@ function AddUser({
         </form>
       </DialogContent>
     </Dialog>
-  )
-}
-
-function Roles({ data, onChange }: { data: AdminOverview; onChange: () => void }) {
-  const [creating, setCreating] = useState(false)
-  return (
-    <section className="grid gap-3">
-      <div className="flex items-center justify-between">
-        <h2 className="font-medium">Roles</h2>
-        <Button size="sm" variant="outline" onClick={() => setCreating(true)}>
-          <PlusIcon aria-hidden /> Add role
-        </Button>
-      </div>
-      {data.roles.map((role) => (
-        <RoleCard key={role.id} role={role} all={data.permissions} onChange={onChange} />
-      ))}
-      {creating && (
-        <RoleEditor
-          all={data.permissions}
-          onClose={() => setCreating(false)}
-          onSave={async (name, perms) => {
-            await api.createRole(name, perms)
-            setCreating(false)
-            onChange()
-          }}
-        />
-      )}
-    </section>
-  )
-}
-
-function RoleCard({ role, all, onChange }: { role: AdminRole; all: AdminOverview['permissions']; onChange: () => void }) {
-  const [editing, setEditing] = useState(false)
-  if (editing) {
-    return (
-      <RoleEditor
-        role={role}
-        all={all}
-        onClose={() => setEditing(false)}
-        onSave={async (name, perms) => {
-          await api.updateRole(role.id, name, perms)
-          setEditing(false)
-          onChange()
-        }}
-      />
-    )
-  }
-  const remove = async () => {
-    if (!confirm(`Delete the role ${role.name}?`)) return
-    try {
-      await api.deleteRole(role.id)
-      toast.success(`Role ${role.name} deleted`)
-      onChange()
-    } catch (e) {
-      toast.error(errorText(e))
-    }
-  }
-  return (
-    <Panel className="p-4">
-      <div className="flex flex-wrap items-center justify-between gap-2">
-        <h3 className="font-medium">
-          {role.name}
-          {role.builtin && <span className="ml-2 text-xs font-normal text-muted-foreground">built-in</span>}
-        </h3>
-        {!role.builtin && (
-          <div className="flex gap-1.5">
-            <Button size="sm" variant="outline" onClick={() => setEditing(true)}>
-              Edit
-            </Button>
-            <Button size="sm" variant="ghost" className="text-destructive" onClick={remove}>
-              Delete
-            </Button>
-          </div>
-        )}
-      </div>
-      <p className="mt-2 text-xs text-muted-foreground">
-        {role.permissions.length === 0
-          ? 'No permissions.'
-          : all
-              .filter((p) => role.permissions.includes(p.name))
-              .map((p) => p.label)
-              .join(' · ')}
-      </p>
-    </Panel>
-  )
-}
-
-function RoleEditor({
-  role,
-  all,
-  onClose,
-  onSave,
-}: {
-  role?: AdminRole
-  all: AdminOverview['permissions']
-  onClose: () => void
-  onSave: (name: string, perms: Permission[]) => Promise<void>
-}) {
-  const [name, setName] = useState(role?.name ?? '')
-  const [perms, setPerms] = useState<Permission[]>(role?.permissions ?? [])
-  const [busy, setBusy] = useState(false)
-  const [error, setError] = useState('')
-  const toggle = (p: Permission) => setPerms((prev) => (prev.includes(p) ? prev.filter((x) => x !== p) : [...prev, p]))
-  const submit = async (e: FormEvent) => {
-    e.preventDefault()
-    setBusy(true)
-    setError('')
-    try {
-      await onSave(name.trim(), perms)
-    } catch (err) {
-      setError(errorText(err))
-      setBusy(false)
-    }
-  }
-  return (
-    <Panel className="p-4">
-      <form onSubmit={submit} className="grid gap-4">
-        <Field>
-          <FieldLabel htmlFor="role-name">{role ? 'Role name' : 'New role name'}</FieldLabel>
-          <Input id="role-name" value={name} className="max-w-xs" onChange={(e) => setName(e.target.value)} required />
-        </Field>
-        <fieldset className="grid gap-2">
-          <legend className="mb-1 text-xs font-medium text-muted-foreground">Permissions</legend>
-          {all.map((p) => (
-            <label key={p.name} className="flex items-center gap-2.5 text-xs">
-              <input
-                type="checkbox"
-                className="size-4 rounded border-input accent-[var(--accent-strong)]"
-                checked={perms.includes(p.name)}
-                onChange={() => toggle(p.name)}
-              />
-              {p.label}
-            </label>
-          ))}
-        </fieldset>
-        <FieldError errors={error ? [{ message: error }] : []} />
-        <div className="flex gap-2">
-          <Button type="submit" size="sm" disabled={busy}>
-            {busy ? 'Saving…' : 'Save role'}
-          </Button>
-          <Button type="button" size="sm" variant="ghost" onClick={onClose}>
-            Cancel
-          </Button>
-        </div>
-      </form>
-    </Panel>
   )
 }

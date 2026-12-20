@@ -66,14 +66,16 @@ enum RoleCommand {
 
 #[derive(Subcommand)]
 enum UserCommand {
-    /// Create an account. Asks for the password, or reads it from stdin.
+    /// Create an account. Asks for the password, or reads it from stdin. Its
+    /// permissions are copied from the named preset (see `siem-api role list`).
     Add {
         username: String,
-        /// The role to give it (see `siem-api role list`). Default: Administrator.
+        /// The permission preset to start from (see `siem-api role list`).
+        /// Default: Administrator. Permissions can be tuned per account in the UI.
         #[arg(long, default_value = siem_api::perm::ADMINISTRATOR)]
         role: String,
     },
-    /// Change an account's role.
+    /// Set an account's permissions from a preset (see `siem-api role list`).
     Role {
         username: String,
         role: String,
@@ -199,12 +201,16 @@ async fn manage_users(command: UserCommand, store: &Store) -> anyhow::Result<()>
             if store.find_user(&username).await?.is_some() {
                 bail!("user {username} already exists");
             }
-            if !store.roles().await?.iter().any(|r| r.name.eq_ignore_ascii_case(&role)) {
-                bail!("unknown role {role:?}; see: siem-api role list");
-            }
-            store.add_user(&username, &hash_password(&read_password()?)?, &role).await?;
+            let perms = store
+                .roles()
+                .await?
+                .into_iter()
+                .find(|r| r.name.eq_ignore_ascii_case(&role))
+                .map(|r| r.permissions)
+                .ok_or_else(|| anyhow::anyhow!("unknown preset {role:?}; see: siem-api role list"))?;
+            store.add_user(&username, &hash_password(&read_password()?)?, &perms).await?;
             audit("user.add", &username).await?;
-            println!("created user {username} ({role})");
+            println!("created user {username} with {} permissions (from {role})", perms.len());
         }
         UserCommand::Del { username } => {
             if !store.delete_user(&username).await? {
@@ -214,11 +220,18 @@ async fn manage_users(command: UserCommand, store: &Store) -> anyhow::Result<()>
             println!("deleted user {username}");
         }
         UserCommand::Role { username, role } => {
-            if !store.set_user_role(&username, &role).await? {
-                bail!("no such user or role");
+            let perms = store
+                .roles()
+                .await?
+                .into_iter()
+                .find(|r| r.name.eq_ignore_ascii_case(&role))
+                .map(|r| r.permissions)
+                .ok_or_else(|| anyhow::anyhow!("unknown preset {role:?}; see: siem-api role list"))?;
+            if !store.set_user_permissions(&username, &perms).await? {
+                bail!("no such user: {username}");
             }
-            audit("user.role", &username).await?;
-            println!("{username} is now {role}");
+            audit("user.permissions", &username).await?;
+            println!("{username} now has the {role} permissions ({})", perms.len());
         }
         UserCommand::Passwd { username } => {
             if !store.set_password(&username, &hash_password(&read_password()?)?, None).await? {
@@ -229,7 +242,8 @@ async fn manage_users(command: UserCommand, store: &Store) -> anyhow::Result<()>
         }
         UserCommand::List => {
             for u in store.users().await? {
-                println!("{:<20} {}", u.username, u.role);
+                let perms = u.permissions.iter().map(|p| p.as_str()).collect::<Vec<_>>().join(", ");
+                println!("{:<20} {}", u.username, if perms.is_empty() { "(no permissions)" } else { &perms });
             }
         }
     }

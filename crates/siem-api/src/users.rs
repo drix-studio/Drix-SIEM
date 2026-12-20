@@ -19,11 +19,12 @@ use crate::perm::Permission;
 #[derive(Serialize)]
 pub struct UserRow {
     username: String,
-    role: String,
+    /// This account's own permissions.
+    permissions: Vec<Permission>,
     #[serde(serialize_with = "rfc3339")]
     created_at: chrono::DateTime<chrono::Utc>,
     /// True for the account making the request, so the UI can mark it and hide the
-    /// delete/role controls for it.
+    /// delete/permission controls for it.
     you: bool,
 }
 
@@ -61,7 +62,7 @@ pub async fn overview(
             .map(|u| UserRow {
                 you: u.username.eq_ignore_ascii_case(&user.username),
                 username: u.username,
-                role: u.role,
+                permissions: u.permissions,
                 created_at: u.created_at,
             })
             .collect(),
@@ -77,7 +78,8 @@ pub async fn overview(
 pub struct NewUser {
     username: String,
     password: String,
-    role: String,
+    /// The account's permissions. The UI fills this from a preset or by hand.
+    permissions: Vec<Permission>,
 }
 
 pub async fn create_user(
@@ -90,41 +92,40 @@ pub async fn create_user(
     if state.store.find_user(&new.username).await?.is_some() {
         return Err(ApiError::BadRequest("that username is taken".to_owned()));
     }
-    if !state.store.roles().await?.iter().any(|r| r.name.eq_ignore_ascii_case(&new.role)) {
-        return Err(ApiError::BadRequest("unknown role".to_owned()));
-    }
     // Hashing is slow; keep it off the async worker threads.
     let password = new.password;
     let hash = tokio::task::spawn_blocking(move || hash_password(&password))
         .await
         .map_err(anyhow::Error::from)?
         .map_err(|e| ApiError::BadRequest(e.to_string()))?;
-    state.store.add_user(&new.username, &hash, &new.role).await?;
-    let detail = json!({ "username": new.username, "role": new.role });
+    state.store.add_user(&new.username, &hash, &new.permissions).await?;
+    let detail = json!({ "username": new.username, "permissions": new.permissions });
     state.store.audit(&user.username, &user.ip.to_string(), "user.add", "success", detail).await?;
     Ok(StatusCode::CREATED)
 }
 
 #[derive(Deserialize)]
-pub struct RoleChange {
-    role: String,
+pub struct PermissionChange {
+    permissions: Vec<Permission>,
 }
 
-pub async fn set_role(
+pub async fn set_permissions(
     State(state): State<Arc<AppState>>,
     user: CurrentUser,
     Path(username): Path<String>,
-    Json(change): Json<RoleChange>,
+    Json(change): Json<PermissionChange>,
 ) -> Result<StatusCode, ApiError> {
     user.require(Permission::ManageUsers)?;
+    // Guard against an admin stripping their own ManageUsers and locking the SIEM's
+    // last administrator out; another admin can still change this account.
     if username.eq_ignore_ascii_case(&user.username) {
-        return Err(ApiError::BadRequest("you cannot change your own role".to_owned()));
+        return Err(ApiError::BadRequest("you cannot change your own permissions".to_owned()));
     }
-    if !state.store.set_user_role(&username, &change.role).await? {
-        return Err(ApiError::BadRequest("unknown user or role".to_owned()));
+    if !state.store.set_user_permissions(&username, &change.permissions).await? {
+        return Err(ApiError::BadRequest("unknown user".to_owned()));
     }
-    let detail = json!({ "username": username, "role": change.role });
-    state.store.audit(&user.username, &user.ip.to_string(), "user.role", "success", detail).await?;
+    let detail = json!({ "username": username, "permissions": change.permissions });
+    state.store.audit(&user.username, &user.ip.to_string(), "user.permissions", "success", detail).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 

@@ -108,9 +108,10 @@ export interface User {
 
 export interface AdminUser {
   username: string
-  role: string
+  /** This account's own permissions. */
+  permissions: Permission[]
   created_at: string
-  /** True for the signed-in account (cannot delete itself or change its own role). */
+  /** True for the signed-in account (cannot delete itself or change its own permissions). */
   you: boolean
 }
 export interface AdminRole {
@@ -233,7 +234,11 @@ async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
       body && typeof body === 'object' && 'error' in body ? String(body.error) : `HTTP ${response.status}`
     throw new ApiError(response.status, message)
   }
-  return (response.status === 204 ? undefined : await response.json()) as T
+  // Some handlers answer with no body (204 No Content, or 201 Created). Reading
+  // the text first and only parsing when there is something avoids a JSON error
+  // on an empty but successful response.
+  const text = await response.text()
+  return (text ? JSON.parse(text) : undefined) as T
 }
 
 const post = (body: unknown): RequestInit => ({
@@ -267,10 +272,10 @@ export const api = {
   installerUrl: (system: 'linux' | 'macos' | 'windows', server: string, name: string) =>
     `/api/agent/installer?${new URLSearchParams({ system, server, name })}`,
   admin: (_query: URLSearchParams, signal: AbortSignal) => request<AdminOverview>('/admin', { signal }),
-  createUser: (username: string, password: string, role: string) =>
-    request<void>('/admin/users', post({ username, password, role })),
-  setUserRole: (username: string, role: string) =>
-    request<void>(`/admin/users/${encodeURIComponent(username)}`, { ...post({ role }), method: 'PATCH' }),
+  createUser: (username: string, password: string, permissions: Permission[]) =>
+    request<void>('/admin/users', post({ username, password, permissions })),
+  setUserPermissions: (username: string, permissions: Permission[]) =>
+    request<void>(`/admin/users/${encodeURIComponent(username)}`, { ...post({ permissions }), method: 'PATCH' }),
   deleteUser: (username: string) =>
     request<void>(`/admin/users/${encodeURIComponent(username)}`, { method: 'DELETE', headers: { 'x-siem-request': '1' } }),
   createRole: (name: string, permissions: Permission[]) => request<void>('/admin/roles', post({ name, permissions })),
