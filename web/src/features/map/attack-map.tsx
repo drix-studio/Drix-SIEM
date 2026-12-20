@@ -154,18 +154,16 @@ export default function AttackMapPage() {
           <div className="grid content-start gap-4">
             <Panel className="overflow-hidden">
               <div ref={ref} className="relative bg-[color:var(--card)]">
-              {/* No clip: the globe's canvas is larger than its slot (inset
-                  -25%) and overflows onto the surrounding card, which is the same
-                  colour as the ocean. The round glow fades out over that card
-                  instead of ending on a hard edge, so zooming never reveals a
-                  clipped border. `size` is lowered so the sphere still looks the
-                  same size as it did in the old, slot-sized canvas. */}
-              <div
-                className="relative mx-auto aspect-square w-full"
-                style={{ maxWidth: 'min(100%, clamp(24rem, 70svh, 52rem))' }}
-              >
+              {/* Full-width band. The globe's canvas is a full-width square,
+                  centred, so the globe reaches both side edges; the band's
+                  height is capped (shorter than the width) so the detail panel
+                  below stays on screen. The square overflows the band top and
+                  bottom, where only faint outer glow sits, and `size` lets the
+                  sphere's glow fade out over the card rather than hard-clip. */}
+              <div className="relative h-[clamp(16rem,46svh,32rem)] w-full overflow-hidden">
                 {!loading && !noData && (
-                  <div className="absolute inset-[-25%]">
+                  <div className="absolute inset-x-0 top-1/2 aspect-square -translate-y-1/2">
+                    <div className="absolute inset-[-25%]">
                     <DotGlobe
                       pins={pins}
                       selected={idx >= 0 ? idx + 1 : -1}
@@ -188,6 +186,7 @@ export default function AttackMapPage() {
                       label={located.length ? `Attack origins: ${names}` : 'No geolocated attack sources'}
                       style={{ width: '100%', height: '100%' }}
                     />
+                    </div>
                   </div>
                 )}
                 {loading && (
