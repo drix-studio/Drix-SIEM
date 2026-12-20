@@ -153,10 +153,15 @@ export default function AttackMapPage() {
         <div className="grid items-start gap-4 xl:grid-cols-[minmax(0,1fr)_17rem]">
           <Panel className="overflow-hidden">
             <div ref={ref} className="relative bg-[color:var(--card)]">
-              {/* Fills the whole card: a full-width square (height follows
-                  width). Circular mask keeps the round glow clean at every zoom
-                  — a square frame would clip it to flat sides once zoomed. */}
-              <div className="relative aspect-square w-full overflow-hidden rounded-full">
+              {/* Circular viewport: the glow ring is round, so a square frame
+                  would clip it to flat sides once you zoom in (the sphere scales
+                  past the edges). Masking to a circle keeps it clean at every
+                  zoom; at rest it looks the same as a square, since the corners
+                  were empty backdrop anyway. */}
+              <div
+                className="relative mx-auto aspect-square w-full overflow-hidden rounded-full"
+                style={{ maxWidth: 'min(100%, clamp(24rem, 70svh, 52rem))' }}
+              >
                 {!loading && !noData && (
                   <DotGlobe
                     pins={pins}
