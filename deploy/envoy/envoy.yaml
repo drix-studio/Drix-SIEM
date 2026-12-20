@@ -146,11 +146,13 @@ static_resources:
                     - name: redirect
                       domains: ["*"]
                       routes:
-                        # Keep the path; send the browser to the TLS port.
+                        # Keep the path; send the browser to the TLS port. 443 is
+                        # the standard HTTPS port, so the browser shows no port in
+                        # the final URL.
                         - match: { prefix: "/" }
                           redirect:
                             https_redirect: true
-                            port_redirect: 8443
+                            port_redirect: 443
                             response_code: MOVED_PERMANENTLY
                 http_filters:
                   - name: envoy.filters.http.router

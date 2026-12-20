@@ -109,7 +109,10 @@ services:
       web: { ipv4_address: 172.31.253.2 }
     ports:
       # Local machine only by default. Set SIEM_UI_BIND=0.0.0.0 to open it up.
-      - "${SIEM_UI_BIND:-127.0.0.1}:8443:8443"
+      # Host port 443 so https://<server> works with no port in the URL; Docker
+      # binds the privileged port, Envoy listens on 8443 inside (no capability
+      # needed under cap_drop: ALL).
+      - "${SIEM_UI_BIND:-127.0.0.1}:443:8443"
       # Plaintext HTTP, redirected straight to HTTPS above. Host port 80 so a bare
       # http://<server> works; Docker binds the privileged port, Envoy listens on
       # 8080 inside (no capability needed under cap_drop: ALL).
