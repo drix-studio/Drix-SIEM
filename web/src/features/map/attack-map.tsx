@@ -153,41 +153,41 @@ export default function AttackMapPage() {
         <div className="grid items-start gap-4 xl:grid-cols-[minmax(0,1fr)_17rem]">
           <Panel className="overflow-hidden">
             <div ref={ref} className="relative bg-[color:var(--card)]">
-              {/* Circular viewport: the glow ring is round, so a square frame
-                  would clip it to flat sides once you zoom in (the sphere scales
-                  past the edges). Masking to a circle keeps it clean at every
-                  zoom; at rest it looks the same as a square, since the corners
-                  were empty backdrop anyway. */}
+              {/* No clip: the globe's canvas is larger than its slot (inset
+                  -25%) and overflows onto the surrounding card, which is the same
+                  colour as the ocean. The round glow fades out over that card
+                  instead of ending on a hard edge, so zooming never reveals a
+                  clipped border. `size` is lowered so the sphere still looks the
+                  same size as it did in the old, slot-sized canvas. */}
               <div
-                className="relative mx-auto aspect-square w-full overflow-hidden rounded-full"
+                className="relative mx-auto aspect-square w-full"
                 style={{ maxWidth: 'min(100%, clamp(24rem, 70svh, 52rem))' }}
               >
                 {!loading && !noData && (
-                  <DotGlobe
-                    pins={pins}
-                    selected={idx >= 0 ? idx + 1 : -1}
-                    onSelect={(i) => select(located[i - 1]?.country ?? null)}
-                    apiRef={globeApi}
-                    arcs={{ mode: located.length > 0 ? 'hub' : 'off', color: look.attack, speed: 45 }}
-                    markers={{ color: look.attack, labelColor: look.label, size: 110, pulse: true, labels: true }}
-                    globe={{
-                      dotColor: look.dot,
-                      oceanColor: look.ocean,
-                      oceanOpacity: 92,
-                      glowColor: look.glow,
-                      glow: 45,
-                      // The glow fades out at r = 1.35 x the sphere radius, so at
-                      // size 74 it reaches the panel edges exactly without being
-                      // clipped into flat sides — as wide as it goes cleanly.
-                      size: 74,
-                      density: 55,
-                      dotSize: 55,
-                    }}
-                    motion={{ autoRotate: true, speed: 6, drag: true, startLng: HOME.lng, tilt: 24 }}
-                    background={{ transparent: true }}
-                    label={located.length ? `Attack origins: ${names}` : 'No geolocated attack sources'}
-                    style={{ width: '100%', height: '100%' }}
-                  />
+                  <div className="absolute inset-[-25%]">
+                    <DotGlobe
+                      pins={pins}
+                      selected={idx >= 0 ? idx + 1 : -1}
+                      onSelect={(i) => select(located[i - 1]?.country ?? null)}
+                      apiRef={globeApi}
+                      arcs={{ mode: located.length > 0 ? 'hub' : 'off', color: look.attack, speed: 45 }}
+                      markers={{ color: look.attack, labelColor: look.label, size: 110, pulse: true, labels: true }}
+                      globe={{
+                        dotColor: look.dot,
+                        oceanColor: look.ocean,
+                        oceanOpacity: 92,
+                        glowColor: look.glow,
+                        glow: 45,
+                        size: 50,
+                        density: 55,
+                        dotSize: 55,
+                      }}
+                      motion={{ autoRotate: true, speed: 6, drag: true, startLng: HOME.lng, tilt: 24 }}
+                      background={{ transparent: true }}
+                      label={located.length ? `Attack origins: ${names}` : 'No geolocated attack sources'}
+                      style={{ width: '100%', height: '100%' }}
+                    />
+                  </div>
                 )}
                 {loading && (
                   <div className="absolute inset-0 grid place-items-center text-sm text-muted-foreground">
@@ -210,7 +210,7 @@ export default function AttackMapPage() {
               </div>
 
               {!loading && !noData && (
-                <div className="flex items-center justify-between gap-3 px-4 pb-3">
+                <div className="relative z-10 flex items-center justify-between gap-3 px-4 pb-3">
                   <p className="min-w-0 text-[11.5px] text-muted-foreground">
                     Click a country · drag to turn · pinch or{' '}
                     <span className="whitespace-nowrap">Ctrl/⌘ + scroll</span> to zoom
