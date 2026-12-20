@@ -160,7 +160,7 @@ export default function AttackMapPage() {
                   below stays on screen. The square overflows the band top and
                   bottom, where only faint outer glow sits, and `size` lets the
                   sphere's glow fade out over the card rather than hard-clip. */}
-              <div className="relative h-[clamp(20rem,70svh,50rem)] w-full overflow-hidden">
+              <div className="relative h-[clamp(20rem,67svh,47rem)] w-full overflow-hidden">
                 {!loading && !noData && (
                   <div className="absolute inset-x-0 top-1/2 aspect-square -translate-y-1/2">
                     <div className="absolute inset-[-25%]">
