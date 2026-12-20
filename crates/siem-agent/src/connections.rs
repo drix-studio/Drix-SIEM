@@ -290,8 +290,12 @@ impl Watcher {
                 // Ports for this machine only are not reachable from the network.
                 if !socket.local.ip().is_loopback() && ports.insert((socket.process.clone(), socket.local)) {
                     let known = self.ports.contains(&(socket.process.clone(), socket.local));
-                    if !known {
-                        events.push(port_opened(socket, self.started));
+                    // Only a port that opens while the agent is running is news. The
+                    // set already open at startup is seeded silently, so a restart
+                    // (every deploy restarts the agent) does not re-report every
+                    // listening port as if it had just opened.
+                    if !known && self.started {
+                        events.push(port_opened(socket));
                     }
                 }
                 continue;
@@ -344,21 +348,16 @@ fn connection(socket: &Socket, remote: SocketAddr, incoming: bool) -> AgentEvent
     event
 }
 
-fn port_opened(socket: &Socket, is_new: bool) -> AgentEvent {
+fn port_opened(socket: &Socket) -> AgentEvent {
     let port = socket.local.port();
-    let message = if is_new {
-        format!("{} opened port {port} to the network", program(socket))
-    } else {
-        format!("{} has port {port} open to the network", program(socket))
-    };
+    let message = format!("{} opened port {port} to the network", program(socket));
     let mut event = AgentEvent::new(Category::Network, "port_open", message)
         .field("user", &socket.user)
         .field("dst_port", port)
         .field("listen_address", socket.local.ip())
         .field("pid", &socket.pid);
     event.process = socket.process.clone();
-    // What was open when the agent started is an inventory, not a change.
-    event.severity = if is_new { Severity::Low } else { Severity::Info };
+    event.severity = Severity::Low;
     event
 }
 
@@ -390,7 +389,8 @@ mod tests {
         let start = Instant::now();
         let events = watcher.update(&parse(LSOF), start);
         let types: Vec<_> = events.iter().map(|e| e.event_type).collect();
-        assert_eq!(types, ["connection_opened", "connection_opened", "port_open", "connection_received"]);
+        // The port open at startup is seeded silently, not reported.
+        assert_eq!(types, ["connection_opened", "connection_opened", "connection_received"]);
         let incoming = events.last().unwrap();
         assert_eq!((get(incoming, "src_ip"), get(incoming, "dst_port")), (Some("192.168.1.9"), Some("22")));
 
@@ -420,11 +420,15 @@ mod tests {
         assert_eq!(ssh.remote, Some("10.0.0.9:51234".parse().unwrap()));
         assert_eq!(sockets[4].local, "10.0.0.5:8006".parse().unwrap(), "IPv4-mapped is written as IPv4");
         assert_eq!(sockets[4].process, "", "another user's program is unknown without root");
-        let unknown = port_opened(&sockets[4], true);
+        let unknown = port_opened(&sockets[4]);
         assert_eq!(unknown.message, "A program opened port 8006 to the network");
 
         let mut watcher = Watcher::default();
-        let types: Vec<_> = watcher.update(&sockets, Instant::now()).iter().map(|e| e.event_type).collect();
+        let now = Instant::now();
+        // First poll seeds the open ports silently; a port is only reported once
+        // the agent is already running and it then appears.
+        watcher.update(&[], now);
+        let types: Vec<_> = watcher.update(&sockets, now).iter().map(|e| e.event_type).collect();
         assert_eq!(types, ["port_open", "port_open", "connection_received", "connection_received"]);
     }
 
