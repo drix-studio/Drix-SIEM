@@ -177,7 +177,7 @@ export default function AttackMapPage() {
                         oceanOpacity: 92,
                         glowColor: look.glow,
                         glow: 45,
-                        size: 50,
+                        size: 45,
                         density: 55,
                         dotSize: 55,
                       }}
