@@ -297,6 +297,9 @@ export const api = {
   /** A plain link: the browser downloads the file itself. */
   installerUrl: (system: 'linux' | 'macos' | 'windows', server: string, name: string) =>
     `/api/agent/installer?${new URLSearchParams({ system, server, name })}`,
+  /** Mints a one-time token so an endpoint can fetch its installer with curl. */
+  installToken: (system: 'linux' | 'macos' | 'windows', server: string, name: string) =>
+    request<{ token: string; expires_at: string }>('/agent/install-token', post({ system, server, name })),
   admin: (_query: URLSearchParams, signal: AbortSignal) => request<AdminOverview>('/admin', { signal }),
   createUser: (username: string, password: string, permissions: Permission[]) =>
     request<void>('/admin/users', post({ username, password, permissions })),

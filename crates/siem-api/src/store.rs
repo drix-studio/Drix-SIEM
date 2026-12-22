@@ -99,6 +99,19 @@ const SCHEMA: &str = "
         issued_by TEXT NOT NULL
     ) STRICT;
 
+    -- Short-lived, single-use tokens that let an endpoint download its installer with
+    -- curl instead of the browser. Only a hash is stored, like session tokens. The
+    -- system/server/name are fixed when the token is made, so the token downloads
+    -- exactly one installer and nothing else.
+    CREATE TABLE IF NOT EXISTS install_tokens (
+        token_hash BLOB PRIMARY KEY,
+        system     TEXT NOT NULL,
+        server     TEXT NOT NULL,
+        name       TEXT NOT NULL,
+        created_by TEXT NOT NULL,
+        expires_at INTEGER NOT NULL
+    ) STRICT, WITHOUT ROWID;
+
     -- Long-lived signing keys the SIEM holds, by name. 'agent_command' signs the
     -- commands sent to agents; agents verify with the matching public key baked into
     -- their installer. The secret is the 32-byte ed25519 seed.
@@ -159,6 +172,16 @@ pub struct AgentCert {
     pub uninstall_key: Option<String>,
     /// The kind of command waiting for this agent, if any ("uninstall").
     pub pending_command: Option<String>,
+}
+
+/// What a one-time installer token downloads.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InstallToken {
+    pub system: String,
+    pub server: String,
+    pub name: String,
+    /// The operator who made the token; recorded as the enroller.
+    pub created_by: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -775,6 +798,63 @@ impl Store {
             db.prepare("SELECT serial, kind, issued_at FROM agent_commands ORDER BY serial")?
                 .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
                 .collect()
+        })
+        .await
+    }
+
+    /// Stores a one-time installer token (only its hash), replacing any token with
+    /// the same hash, and clears expired ones while here.
+    pub async fn create_install_token(
+        &self,
+        token_hash: [u8; 32],
+        system: &str,
+        server: &str,
+        name: &str,
+        created_by: &str,
+        expires_at: i64,
+    ) -> anyhow::Result<()> {
+        let (system, server, name, by) =
+            (system.to_owned(), server.to_owned(), name.to_owned(), created_by.to_owned());
+        self.run(move |db| {
+            db.execute("DELETE FROM install_tokens WHERE expires_at < ?1", [Utc::now().timestamp()])?;
+            db.execute(
+                "INSERT OR REPLACE INTO install_tokens
+                    (token_hash, system, server, name, created_by, expires_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![token_hash.as_slice(), system, server, name, by, expires_at],
+            )
+        })
+        .await
+        .map(drop)
+    }
+
+    /// Spends an installer token: if it exists and has not expired, deletes it (so it
+    /// works once) and returns what installer it is for. None otherwise.
+    pub async fn consume_install_token(
+        &self,
+        token_hash: [u8; 32],
+    ) -> anyhow::Result<Option<InstallToken>> {
+        self.run(move |db| {
+            let now = Utc::now().timestamp();
+            let found = db
+                .query_row(
+                    "SELECT system, server, name, created_by FROM install_tokens
+                     WHERE token_hash = ?1 AND expires_at >= ?2",
+                    params![token_hash.as_slice(), now],
+                    |row| {
+                        Ok(InstallToken {
+                            system: row.get(0)?,
+                            server: row.get(1)?,
+                            name: row.get(2)?,
+                            created_by: row.get(3)?,
+                        })
+                    },
+                )
+                .optional()?;
+            if found.is_some() {
+                db.execute("DELETE FROM install_tokens WHERE token_hash = ?1", [token_hash.as_slice()])?;
+            }
+            Ok(found)
         })
         .await
     }

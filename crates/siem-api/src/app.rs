@@ -77,6 +77,10 @@ pub fn router(state: Arc<AppState>, web_dir: &Path) -> Router {
         .route("/intel", get(intel::status))
         .route("/agent", get(agents::info))
         .route("/agent/installer", get(agents::installer))
+        .route("/agent/install-token", post(agents::install_token))
+        // Token-authenticated installer download for a curl install command. No
+        // session: the one-time token in the query is the authorisation.
+        .route("/agent/install", get(agents::installer_with_token))
         .route("/agent/certs", get(agents::certs))
         .route("/agent/certs/{serial}/revoke", post(agents::revoke))
         .route("/agent/certs/{serial}/uninstall", post(agents::uninstall))

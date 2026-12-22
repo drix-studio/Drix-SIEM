@@ -123,36 +123,51 @@ pub async fn installer(
 ) -> Result<impl IntoResponse, ApiError> {
     user.require(Permission::ManageDevices)?;
     let Query(request) = request.map_err(|e| ApiError::BadRequest(e.body_text()))?;
+    build_installer(&state, &request.system, &request.server, request.name.trim(), &user.username, &user.ip.to_string())
+        .await
+}
+
+/// A one-time installer token from a curl install command (see `install_token`).
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TokenQuery {
+    token: String,
+}
+
+/// Downloads an installer with a one-time token instead of a session, so an endpoint
+/// can fetch it with curl. The token fixes the system, server and name, and is spent
+/// on use.
+pub async fn installer_with_token(
+    State(state): State<Arc<AppState>>,
+    ip: crate::auth::ClientIp,
+    request: Result<Query<TokenQuery>, QueryRejection>,
+) -> Result<impl IntoResponse, ApiError> {
+    let Query(request) = request.map_err(|e| ApiError::BadRequest(e.body_text()))?;
+    let hash: [u8; 32] = Sha256::digest(request.token.as_bytes()).into();
+    let token = state.store.consume_install_token(hash).await?.ok_or_else(|| {
+        ApiError::BadRequest("this install link is invalid or has expired; make a new one".to_owned())
+    })?;
+    build_installer(&state, &token.system, &token.server, &token.name, &token.created_by, &ip.0.to_string()).await
+}
+
+/// Validates the request, issues a per-device certificate, and builds the installer
+/// for the chosen system. Shared by the session and token download handlers.
+async fn build_installer(
+    state: &Arc<AppState>,
+    system: &str,
+    server_name: &str,
+    name: &str,
+    issued_by: &str,
+    ip: &str,
+) -> Result<impl IntoResponse + use<>, ApiError> {
     let config = state.agents.as_ref().ok_or(ApiError::NotFound)?;
-    // Only a name from the certificate: the agent could not verify any other, and
-    // the name ends up inside a script.
-    if !servers(&config.collector_cert_file)?.contains(&request.server) {
-        return Err(ApiError::BadRequest(
-            "the collector's certificate does not contain that name".to_owned(),
-        ));
-    }
-    let name = request.name.trim();
-    if name.is_empty()
-        || name.len() > 64
-        || !name.chars().all(|c| c.is_ascii_alphanumeric() || "-._".contains(c))
-    {
-        return Err(ApiError::BadRequest(
-            "a device name is 1-64 letters, digits, '-', '.' or '_'".to_owned(),
-        ));
-    }
-    let (template, file_name, content_type) = match request.system.as_str() {
+    check_request(config, system, server_name, name)?;
+    let (template, file_name, content_type) = match system {
         "linux" => (LINUX, "install-drix-agent.sh", "text/x-shellscript; charset=utf-8"),
         "macos" => (MACOS, "install-drix-agent-macos.sh", "text/x-shellscript; charset=utf-8"),
         "windows" => (WINDOWS, "drix-agent-windows.zip", "application/zip"),
         _ => return Err(ApiError::BadRequest("system must be linux, macos or windows".to_owned())),
     };
-    // The macOS binary is optional (it has to be built on a Mac); without it the
-    // script would have an empty payload, so refuse rather than hand one out.
-    if request.system == "macos" && !config.dir.join("macos/siem-agent").exists() {
-        return Err(ApiError::BadRequest(
-            "no macOS agent is available; build it on a Mac with scripts/build-macos-agent.sh".to_owned(),
-        ));
-    }
     // Sign a per-device certificate and record it; the installer bundles it, and the
     // agent presents it so the collector knows the device is enrolled.
     let device = crate::signing::issue(&config.agent_ca_cert, &config.agent_ca_key, name)
@@ -163,19 +178,18 @@ pub async fn installer(
     let uninstall_key = random_hex(16);
     let uninstall_salt = random_hex(8);
     let uninstall_hash = sha256_hex(&format!("{uninstall_salt}:{uninstall_key}"));
-    state.store.record_agent_cert(&device.serial, name, &user.username, Some(&uninstall_key)).await?;
+    state.store.record_agent_cert(&device.serial, name, issued_by, Some(&uninstall_key)).await?;
     // The public key the agent verifies SIEM commands against (e.g. remote uninstall).
     let command_pubkey = crate::commands::public_key_hex(&crate::commands::signing_key(&state.store).await?);
-    let detail =
-        json!({ "system": request.system, "server": request.server, "name": name, "serial": device.serial });
-    state.store.audit(&user.username, &user.ip.to_string(), "agent.enroll", "success", detail).await?;
+    let detail = json!({ "system": system, "server": server_name, "name": name, "serial": device.serial });
+    state.store.audit(issued_by, ip, "agent.enroll", "success", detail).await?;
 
     let packed = state.packed.0.get_or_try_init(|| pack(config.dir.clone())).await?;
     let ca = std::fs::read_to_string(&config.ca_file).map_err(anyhow::Error::from)?;
-    let server = if request.server.contains(':') {
-        format!("[{}]:{}", request.server, config.port)
+    let server = if server_name.contains(':') {
+        format!("[{}]:{}", server_name, config.port)
     } else {
-        format!("{}:{}", request.server, config.port)
+        format!("{}:{}", server_name, config.port)
     };
     let mut script = template
         .replace("{{GENERATED}}", &Utc::now().format("%Y-%m-%d %H:%M UTC").to_string())
@@ -193,7 +207,7 @@ pub async fn installer(
             .replace(&format!("{{{{AGENT_{name}}}}}"), &payload.base64)
             .replace(&format!("{{{{SHA256_{name}}}}}"), &payload.sha256);
     }
-    let body = if request.system == "windows" {
+    let body = if system == "windows" {
         // PowerShell reads a script without a byte order mark as the local code page.
         script.insert(0, '\u{feff}');
         let script = script.replace('\n', "\r\n");
@@ -321,6 +335,78 @@ pub async fn cancel_command(
         .audit(&user.username, &user.ip.to_string(), "agent.cancel_command", "success", json!({ "serial": serial }))
         .await?;
     Ok(axum::http::StatusCode::NO_CONTENT)
+}
+
+/// Checks a system/server/name against the collector certificate and the name rules,
+/// and that the chosen agent is actually available. Shared by the download and the
+/// install-token handlers.
+fn check_request(config: &AgentsConfig, system: &str, server: &str, name: &str) -> Result<(), ApiError> {
+    // Only a name from the certificate: the agent could not verify any other, and the
+    // name ends up inside a script.
+    if !servers(&config.collector_cert_file)?.contains(&server.to_owned()) {
+        return Err(ApiError::BadRequest("the collector's certificate does not contain that name".to_owned()));
+    }
+    if name.is_empty() || name.len() > 64 || !name.chars().all(|c| c.is_ascii_alphanumeric() || "-._".contains(c))
+    {
+        return Err(ApiError::BadRequest("a device name is 1-64 letters, digits, '-', '.' or '_'".to_owned()));
+    }
+    if !matches!(system, "linux" | "macos" | "windows") {
+        return Err(ApiError::BadRequest("system must be linux, macos or windows".to_owned()));
+    }
+    // The macOS binary is optional (it has to be built on a Mac); without it the
+    // script would have an empty payload, so refuse rather than hand one out.
+    if system == "macos" && !config.dir.join("macos/siem-agent").exists() {
+        return Err(ApiError::BadRequest(
+            "no macOS agent is available; build it on a Mac with scripts/build-macos-agent.sh".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+/// How long a one-time install token is valid.
+const INSTALL_TOKEN_TTL: chrono::Duration = chrono::Duration::minutes(15);
+
+#[derive(Serialize)]
+pub struct InstallCommand {
+    /// The token to put in the curl URL.
+    token: String,
+    /// When it stops working (RFC 3339).
+    #[serde(serialize_with = "rfc3339")]
+    expires_at: chrono::DateTime<chrono::Utc>,
+}
+
+/// Mints a one-time, short-lived token so an endpoint can download its installer with
+/// curl instead of the browser. The token fixes the system, server and name.
+pub async fn install_token(
+    State(state): State<Arc<AppState>>,
+    user: CurrentUser,
+    request: Result<Json<Request>, axum::extract::rejection::JsonRejection>,
+) -> Result<Json<InstallCommand>, ApiError> {
+    user.require(Permission::ManageDevices)?;
+    let Json(request) = request.map_err(|e| ApiError::BadRequest(e.body_text()))?;
+    let config = state.agents.as_ref().ok_or(ApiError::NotFound)?;
+    let name = request.name.trim();
+    check_request(config, &request.system, &request.server, name)?;
+    // A long random token; only its hash is stored, so a copy of the database holds
+    // nothing that can download an installer.
+    let token = random_hex(32);
+    let hash: [u8; 32] = Sha256::digest(token.as_bytes()).into();
+    let expires_at = Utc::now() + INSTALL_TOKEN_TTL;
+    state
+        .store
+        .create_install_token(hash, &request.system, &request.server, name, &user.username, expires_at.timestamp())
+        .await?;
+    state
+        .store
+        .audit(
+            &user.username,
+            &user.ip.to_string(),
+            "agent.install_token",
+            "success",
+            json!({ "system": request.system, "server": request.server, "name": name }),
+        )
+        .await?;
+    Ok(Json(InstallCommand { token, expires_at }))
 }
 
 /// A hex string of `bytes` random bytes.

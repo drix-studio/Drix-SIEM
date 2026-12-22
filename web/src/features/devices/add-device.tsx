@@ -1,4 +1,4 @@
-import { ChevronDownIcon, CopyIcon, DownloadIcon, TriangleAlertIcon } from 'lucide-react'
+import { ChevronDownIcon, CopyIcon, DownloadIcon, TerminalIcon, TriangleAlertIcon } from 'lucide-react'
 import { type ReactNode, useState } from 'react'
 import { toast } from 'sonner'
 import { ErrorState, RowsSkeleton } from '@/components/states'
@@ -13,7 +13,7 @@ import {
 } from '@/components/ui/dropdown-menu'
 import { ToggleGroup, ToggleGroupItem } from '@/components/ui/toggle-group'
 import { Input } from '@/components/ui/input'
-import { type AgentInfo, api } from '@/lib/api'
+import { type AgentInfo, api, errorText } from '@/lib/api'
 import { useRequest } from '@/lib/use-request'
 
 const KINDS = {
@@ -131,6 +131,7 @@ function Steps({ kind, info }: { kind: Kind; info: AgentInfo }) {
           </Button>
         </span>
       </Step>
+      {system !== 'windows' && <OneCommandInstall system={system} server={server} name={name.trim()} />}
       {system === 'linux' && (
         <>
           <Step n={2}>
@@ -234,6 +235,58 @@ function ServerChoice(props: { servers: string[]; usable: string[]; value: strin
           </DropdownMenuRadioGroup>
         </DropdownMenuContent>
       </DropdownMenu>
+    </div>
+  )
+}
+
+/**
+ * Builds a one-time curl command that installs the agent without downloading the
+ * file by hand. The token is minted on demand, fixes this system/server/name, works
+ * once and expires in 15 minutes. `-k` skips the TLS check because a fresh endpoint
+ * does not have this SIEM's CA yet; see the note below.
+ */
+function OneCommandInstall({ system, server, name }: { system: 'linux' | 'macos'; server: string; name: string }) {
+  const [command, setCommand] = useState<string | null>(null)
+  const [busy, setBusy] = useState(false)
+
+  const create = async () => {
+    setBusy(true)
+    try {
+      const { token } = await api.installToken(system, server, name)
+      const url = `${window.location.origin}/api/agent/install?token=${token}`
+      const run = system === 'macos' ? 'sh' : 'sudo sh'
+      setCommand(`curl -fsSLk "${url}" -o drix-agent.sh && ${run} drix-agent.sh`)
+    } catch (e) {
+      toast.error(errorText(e))
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  return (
+    <div className="grid grid-cols-[1.5rem_minmax(0,1fr)] gap-2">
+      <span aria-hidden className="grid size-5 place-items-center rounded-full border text-muted-foreground">
+        <TerminalIcon className="size-3" />
+      </span>
+      <div className="leading-5">
+        Or install with one command on the machine — no download or copy needed:
+        {command ? (
+          <>
+            <Command text={command} />
+            <p className="text-muted-foreground">
+              Works once and expires in 15 minutes. <code className="font-mono">-k</code> skips the certificate check
+              because a new machine does not have this SIEM’s CA yet; on an untrusted network, place the CA and use{' '}
+              <code className="font-mono">--cacert</code> instead.
+            </p>
+          </>
+        ) : (
+          <div className="mt-2">
+            <Button size="sm" variant="outline" disabled={!server || !name || busy} onClick={create}>
+              <TerminalIcon aria-hidden /> {busy ? 'Creating…' : 'Create install command'}
+            </Button>
+          </div>
+        )}
+      </div>
     </div>
   )
 }

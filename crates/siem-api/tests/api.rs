@@ -627,8 +627,8 @@ async fn installers_contain_the_agent_the_ca_and_a_certified_address() {
         api.post(&format!("/api/agent/certs/{mac_serial}/uninstall"), &cookie, json!({})).await.status(),
         StatusCode::NO_CONTENT
     );
-    let body = std::fs::read_to_string(dir.path().join(format!("agents/commands/{mac_serial}"))).unwrap();
-    let command: serde_json::Value = serde_json::from_str(&body).unwrap();
+    let command_file = std::fs::read_to_string(dir.path().join(format!("agents/commands/{mac_serial}"))).unwrap();
+    let command: serde_json::Value = serde_json::from_str(&command_file).unwrap();
     assert_eq!(command["command"], "uninstall");
     assert_eq!(command["serial"], mac_serial);
     // The signature verifies against the SIEM's command key, so an agent would act on
@@ -658,6 +658,22 @@ async fn installers_contain_the_agent_the_ca_and_a_certified_address() {
         StatusCode::NO_CONTENT
     );
     assert!(!dir.path().join(format!("agents/commands/{mac_serial}")).exists());
+
+    // A one-time install token downloads the installer with no session, once.
+    let minted = body(
+        api.post("/api/agent/install-token", &cookie, json!({ "system": "linux", "server": "siem.lab", "name": "curl-1" }))
+            .await,
+    )
+    .await;
+    let token = minted["token"].as_str().unwrap().to_owned();
+    // No cookie: the token in the URL is the only authorisation.
+    let download = api.get(&format!("/api/agent/install?token={token}"), "").await;
+    assert_eq!(download.status(), StatusCode::OK);
+    let script = String::from_utf8(download.into_body().collect().await.unwrap().to_bytes().to_vec()).unwrap();
+    assert!(script.starts_with("#!/bin/sh") && script.contains("SERVER='siem.lab:6514'"));
+    // It works only once, and an unknown token is refused.
+    assert_eq!(api.get(&format!("/api/agent/install?token={token}"), "").await.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(api.get("/api/agent/install?token=deadbeef", "").await.status(), StatusCode::BAD_REQUEST);
 }
 
 #[tokio::test]
