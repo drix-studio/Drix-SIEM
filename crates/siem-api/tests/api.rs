@@ -619,6 +619,45 @@ async fn installers_contain_the_agent_the_ca_and_a_certified_address() {
     assert_eq!(revoked.trim(), serial);
     // A viewer-less check: revoke needs the manage_devices permission (ana is admin, ok).
     assert_eq!(api.get("/api/agent/certs", &cookie).await.status(), StatusCode::OK);
+
+    // Uninstalling an agent queues a signed command for the collector to relay, and
+    // revokes the certificate too.
+    let mac_serial = certs.iter().find(|c| c.name == "mac-1").unwrap().serial.clone();
+    assert_eq!(
+        api.post(&format!("/api/agent/certs/{mac_serial}/uninstall"), &cookie, json!({})).await.status(),
+        StatusCode::NO_CONTENT
+    );
+    let body = std::fs::read_to_string(dir.path().join(format!("agents/commands/{mac_serial}"))).unwrap();
+    let command: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(command["command"], "uninstall");
+    assert_eq!(command["serial"], mac_serial);
+    // The signature verifies against the SIEM's command key, so an agent would act on
+    // it. A different serial in the message must not verify against the same signature.
+    let key = siem_api::commands::signing_key(&api.store).await.unwrap();
+    let issued_at = command["issued_at"].as_i64().unwrap();
+    let sig_hex = command["sig"].as_str().unwrap();
+    let sig_bytes: Vec<u8> =
+        (0..sig_hex.len()).step_by(2).map(|i| u8::from_str_radix(&sig_hex[i..i + 2], 16).unwrap()).collect();
+    let signature = ed25519_dalek::Signature::from_slice(&sig_bytes).unwrap();
+    use ed25519_dalek::Verifier;
+    let good = format!("drix-agent-command\n1\nuninstall\n{mac_serial}\n{issued_at}");
+    assert!(key.verifying_key().verify(good.as_bytes(), &signature).is_ok());
+    let wrong = format!("drix-agent-command\n1\nuninstall\n{serial}\n{issued_at}");
+    assert!(key.verifying_key().verify(wrong.as_bytes(), &signature).is_err());
+    // It is revoked as well, and the Devices list shows the pending command and the
+    // per-device uninstall key.
+    let revoked = std::fs::read_to_string(dir.path().join("agents/revoked")).unwrap();
+    assert!(revoked.lines().any(|l| l.trim() == mac_serial));
+    let mac = api.store.agent_certs().await.unwrap().into_iter().find(|c| c.name == "mac-1").unwrap();
+    assert_eq!(mac.pending_command.as_deref(), Some("uninstall"));
+    assert!(mac.uninstall_key.is_some());
+
+    // Cancelling removes the command file again.
+    assert_eq!(
+        api.post(&format!("/api/agent/certs/{mac_serial}/cancel-command"), &cookie, json!({})).await.status(),
+        StatusCode::NO_CONTENT
+    );
+    assert!(!dir.path().join(format!("agents/commands/{mac_serial}")).exists());
 }
 
 #[tokio::test]

@@ -13,6 +13,7 @@ pub mod alerts;
 pub mod app;
 pub mod audit;
 pub mod auth;
+pub mod commands;
 pub mod config;
 pub mod devices;
 pub mod error;

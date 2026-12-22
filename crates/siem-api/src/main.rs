@@ -110,7 +110,7 @@ async fn main() -> anyhow::Result<()> {
         Command::AgentCert { name } => {
             let agents = config.agents.as_ref().context("agent sign-in is not configured in api.toml")?;
             let device = siem_api::signing::issue(&agents.agent_ca_cert, &agents.agent_ca_key, &name)?;
-            store.record_agent_cert(&device.serial, &name, "(command line)").await?;
+            store.record_agent_cert(&device.serial, &name, "(command line)", None).await?;
             store
                 .audit(
                     "(command line)",
@@ -167,6 +167,12 @@ async fn run(config: Config, store: Store) -> anyhow::Result<()> {
         siem_api::agents::write_revocation_file(&store, &agents.revocation_file)
             .await
             .context("writing the agent revocation file")?;
+        // Rebuild the files the collector relays to agents from the waiting commands.
+        let key = siem_api::commands::signing_key(&store).await.context("loading the command key")?;
+        let dir = siem_api::commands::command_dir(&agents.revocation_file);
+        siem_api::commands::write_command_files(&store, &dir, &key)
+            .await
+            .context("writing the agent command files")?;
     }
     let app = router(
         AppState::new(store, clickhouse, config.trusted_proxies.clone(), config.agents.clone())?,

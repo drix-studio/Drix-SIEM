@@ -77,6 +77,13 @@ impl Collector {
             shutdown: shutdown.clone(),
             connections: connections.clone(),
             revocation_file: config.tls.as_ref().and_then(|t| t.revocation_file.clone()).map(Arc::new),
+            // Commands live beside the revocation file, in a `commands` directory.
+            command_dir: config
+                .tls
+                .as_ref()
+                .and_then(|t| t.revocation_file.as_ref())
+                .and_then(|f| f.parent())
+                .map(|p| Arc::new(p.join("commands"))),
         };
 
         // Bind everything before spawning anything, so a port conflict is a clean

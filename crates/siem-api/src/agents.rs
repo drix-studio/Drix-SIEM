@@ -157,7 +157,15 @@ pub async fn installer(
     // agent presents it so the collector knows the device is enrolled.
     let device = crate::signing::issue(&config.agent_ca_cert, &config.agent_ca_key, name)
         .map_err(|e| ApiError::Internal(e.context("issuing the agent certificate")))?;
-    state.store.record_agent_cert(&device.serial, name, &user.username).await?;
+    // A per-device key that protects the local `--uninstall`: the operator reads it
+    // off the Devices page, the endpoint keeps only a salted hash. Remote uninstall
+    // does not use it (the signed command authorises that).
+    let uninstall_key = random_hex(16);
+    let uninstall_salt = random_hex(8);
+    let uninstall_hash = sha256_hex(&format!("{uninstall_salt}:{uninstall_key}"));
+    state.store.record_agent_cert(&device.serial, name, &user.username, Some(&uninstall_key)).await?;
+    // The public key the agent verifies SIEM commands against (e.g. remote uninstall).
+    let command_pubkey = crate::commands::public_key_hex(&crate::commands::signing_key(&state.store).await?);
     let detail =
         json!({ "system": request.system, "server": request.server, "name": name, "serial": device.serial });
     state.store.audit(&user.username, &user.ip.to_string(), "agent.enroll", "success", detail).await?;
@@ -175,7 +183,11 @@ pub async fn installer(
         .replace("{{NAME}}", name)
         .replace("{{CA}}", ca.trim())
         .replace("{{DEVICE_CERT}}", device.cert_pem.trim())
-        .replace("{{DEVICE_KEY}}", device.key_pem.trim());
+        .replace("{{DEVICE_KEY}}", device.key_pem.trim())
+        .replace("{{SERIAL}}", &device.serial)
+        .replace("{{COMMAND_PUBKEY}}", &command_pubkey)
+        .replace("{{UNINSTALL_SALT}}", &uninstall_salt)
+        .replace("{{UNINSTALL_HASH}}", &uninstall_hash);
     for (name, payload) in packed {
         script = script
             .replace(&format!("{{{{AGENT_{name}}}}}"), &payload.base64)
@@ -263,6 +275,70 @@ pub async fn revoke(
     Ok(axum::http::StatusCode::NO_CONTENT)
 }
 
+/// Tells an agent to uninstall itself from its machine. Queues a signed command the
+/// collector relays over the agent's connection, and revokes the certificate so an
+/// offline machine cannot send logs if it comes back before it is removed.
+pub async fn uninstall(
+    State(state): State<Arc<AppState>>,
+    user: CurrentUser,
+    axum::extract::Path(serial): axum::extract::Path<String>,
+) -> Result<axum::http::StatusCode, ApiError> {
+    user.require(crate::perm::Permission::ManageDevices)?;
+    let config = state.agents.as_ref().ok_or(ApiError::NotFound)?;
+    if !state.store.queue_agent_command(&serial, crate::commands::UNINSTALL, &user.username).await? {
+        return Err(ApiError::NotFound);
+    }
+    // Revoke as well; it may already be revoked, which is fine.
+    state.store.revoke_agent_cert(&serial, &user.username).await?;
+    write_revocation_file(&state.store, &config.revocation_file).await?;
+    let key = crate::commands::signing_key(&state.store).await?;
+    let dir = crate::commands::command_dir(&config.revocation_file);
+    crate::commands::write_command_files(&state.store, &dir, &key).await?;
+    state
+        .store
+        .audit(&user.username, &user.ip.to_string(), "agent.uninstall", "success", json!({ "serial": serial }))
+        .await?;
+    Ok(axum::http::StatusCode::NO_CONTENT)
+}
+
+/// Clears a pending uninstall command (before the agent has acted on it), e.g. if it
+/// was issued by mistake. The certificate stays revoked; re-enable it by re-enrolling.
+pub async fn cancel_command(
+    State(state): State<Arc<AppState>>,
+    user: CurrentUser,
+    axum::extract::Path(serial): axum::extract::Path<String>,
+) -> Result<axum::http::StatusCode, ApiError> {
+    user.require(crate::perm::Permission::ManageDevices)?;
+    let config = state.agents.as_ref().ok_or(ApiError::NotFound)?;
+    if !state.store.clear_agent_command(&serial).await? {
+        return Err(ApiError::NotFound);
+    }
+    let key = crate::commands::signing_key(&state.store).await?;
+    let dir = crate::commands::command_dir(&config.revocation_file);
+    crate::commands::write_command_files(&state.store, &dir, &key).await?;
+    state
+        .store
+        .audit(&user.username, &user.ip.to_string(), "agent.cancel_command", "success", json!({ "serial": serial }))
+        .await?;
+    Ok(axum::http::StatusCode::NO_CONTENT)
+}
+
+/// A hex string of `bytes` random bytes.
+fn random_hex(bytes: usize) -> String {
+    let mut buf = vec![0u8; bytes];
+    // getrandom only fails if the OS has no randomness source, which does not happen
+    // in practice; fall back to an empty string, which just means no key is set.
+    if getrandom::fill(&mut buf).is_err() {
+        return String::new();
+    }
+    buf.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Lower-case hex SHA-256 of a string.
+fn sha256_hex(input: &str) -> String {
+    Sha256::digest(input.as_bytes()).iter().map(|b| format!("{b:02x}")).collect()
+}
+
 #[derive(Serialize)]
 pub struct CertRow {
     serial: String,
@@ -274,6 +350,10 @@ pub struct CertRow {
     #[serde(serialize_with = "rfc3339_opt")]
     revoked_at: Option<chrono::DateTime<chrono::Utc>>,
     revoked_by: Option<String>,
+    /// The device's uninstall key, for the local `--uninstall`. None on old devices.
+    uninstall_key: Option<String>,
+    /// The command waiting for this agent ("uninstall"), if any.
+    pending_command: Option<String>,
 }
 
 impl From<crate::store::AgentCert> for CertRow {
@@ -286,6 +366,8 @@ impl From<crate::store::AgentCert> for CertRow {
             revoked: c.revoked_at.is_some(),
             revoked_at: c.revoked_at,
             revoked_by: c.revoked_by,
+            uninstall_key: c.uninstall_key,
+            pending_command: c.pending_command,
         }
     }
 }

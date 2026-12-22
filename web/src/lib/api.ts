@@ -181,6 +181,22 @@ export interface Device {
   hourly: number[]
 }
 
+/** An issued agent certificate, as the Devices page manages it. */
+export interface AgentCert {
+  serial: string
+  /** The device name (the host the agent reports as). */
+  name: string
+  issued_at: string
+  issued_by: string
+  revoked: boolean
+  revoked_at: string | null
+  revoked_by: string | null
+  /** The device's uninstall key, for the local `--uninstall`. */
+  uninstall_key: string | null
+  /** The command waiting for this agent ("uninstall"), if any. */
+  pending_command: string | null
+}
+
 export interface IntelSource {
   /** A blocklist, or "geo" for the country data. */
   name: string
@@ -268,6 +284,16 @@ export const api = {
   devices: (_query: URLSearchParams, signal: AbortSignal) => request<Device[]>('/devices', { signal }),
   intel: (_query: URLSearchParams, signal: AbortSignal) => request<IntelSource[]>('/intel', { signal }),
   agentInfo: (_query: URLSearchParams, signal: AbortSignal) => request<AgentInfo>('/agent', { signal }),
+  agentCerts: (_query: URLSearchParams, signal: AbortSignal) => request<AgentCert[]>('/agent/certs', { signal }),
+  /** Tells the agent to uninstall itself, and revokes its certificate. */
+  uninstallAgent: (serial: string) =>
+    request<void>(`/agent/certs/${encodeURIComponent(serial)}/uninstall`, post({})),
+  /** Clears a pending uninstall before the agent has acted on it. */
+  cancelAgentCommand: (serial: string) =>
+    request<void>(`/agent/certs/${encodeURIComponent(serial)}/cancel-command`, post({})),
+  /** Revokes an agent's certificate without asking it to uninstall. */
+  revokeAgent: (serial: string) =>
+    request<void>(`/agent/certs/${encodeURIComponent(serial)}/revoke`, post({})),
   /** A plain link: the browser downloads the file itself. */
   installerUrl: (system: 'linux' | 'macos' | 'windows', server: string, name: string) =>
     `/api/agent/installer?${new URLSearchParams({ system, server, name })}`,

@@ -22,6 +22,7 @@ mod sudo;
 mod tail;
 mod transport;
 mod unified_log;
+mod uninstall;
 mod windows;
 
 use std::fs::OpenOptions;
@@ -55,6 +56,14 @@ struct Cli {
     /// The name this computer gets in the SIEM. Default: its network name.
     #[arg(long)]
     host: Option<String>,
+    /// The SIEM's public key (hex) for verifying commands it sends, such as a remote
+    /// uninstall. Needs --serial. Without both, the agent accepts no commands.
+    #[arg(long, requires = "serial")]
+    command_key: Option<String>,
+    /// This device's certificate serial (hex), so a command meant for it is accepted
+    /// and one meant for another device is not. Needs --command-key.
+    #[arg(long, requires = "command_key")]
+    serial: Option<String>,
     /// Print the events instead of sending them, to see what would be shared.
     #[arg(long)]
     print: bool,
@@ -90,7 +99,8 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
         match cli.ca_file {
             Some(ca_file) if !cli.print => {
                 let cert = cli.cert_file.as_deref().zip(cli.key_file.as_deref());
-                Transport::new(cli.server, &ca_file, cert, host)?.run(events).await;
+                let command = cli.command_key.as_deref().zip(cli.serial.as_deref());
+                Transport::new(cli.server, &ca_file, cert, host, command)?.run(events).await;
             }
             _ => {
                 while let Some(event) = events.recv().await {

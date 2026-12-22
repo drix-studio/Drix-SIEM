@@ -2,8 +2,12 @@
 # Drix SIEM agent for macOS. Made by the SIEM on {{GENERATED}}. Sends this Mac's
 # security events to {{SERVER}} over TLS 1.3 with post-quantum key exchange.
 #
-#   sh install-drix-agent-macos.sh              install or update, and start
-#   sh install-drix-agent-macos.sh --uninstall  remove everything it installed
+#   sh install-drix-agent-macos.sh                        install or update, and start
+#   sh install-drix-agent-macos.sh --uninstall --key KEY  remove everything it installed
+#
+# The uninstall key is per-device; find it in the SIEM under Devices. It stops a
+# casual uninstall. (You own this account's files, so you can still delete them by
+# hand; the key only guards this installer's own uninstall.)
 #
 # No admin rights needed: it installs a per-user LaunchAgent that runs as you and
 # only reads the log. Messages: ~/Library/Logs/drix-siem-agent.log
@@ -15,6 +19,8 @@ FOLDER="$HOME/Library/Application Support/Drix SIEM"
 PLIST="$HOME/Library/LaunchAgents/$LABEL.plist"
 LOG="$HOME/Library/Logs/drix-siem-agent.log"
 DOMAIN="gui/$(id -u)"
+UNINSTALL_SALT='{{UNINSTALL_SALT}}'
+UNINSTALL_HASH='{{UNINSTALL_HASH}}'
 
 fail() { printf 'Error: %s\n' "$*" >&2; exit 1; }
 
@@ -25,6 +31,11 @@ main() {
 [ "$(id -u)" != 0 ] || fail "run it as your normal user, not with sudo"
 
 if [ "${1:-}" = "--uninstall" ]; then
+    key=""
+    [ "${2:-}" = "--key" ] && key="${3:-}"
+    got=$(printf '%s' "$UNINSTALL_SALT:$key" | shasum -a 256 | cut -d' ' -f1)
+    [ "$got" = "$UNINSTALL_HASH" ] ||
+        fail "wrong or missing --key; find this device's uninstall key in the SIEM under Devices"
     launchctl bootout "$DOMAIN/$LABEL" 2>/dev/null || true
     rm -f "$PLIST" "$LOG"
     rm -rf "$FOLDER"
@@ -76,7 +87,8 @@ plutil -insert Label -string "$LABEL" "$PLIST"
 plutil -insert ProgramArguments -array "$PLIST"
 # Each argument is inserted on its own, so the spaces in the folder path are safe.
 for arg in "$FOLDER/siem-agent" --server "$SERVER" --ca-file "$FOLDER/ca.crt" \
-    --cert-file "$FOLDER/agent.crt" --key-file "$FOLDER/agent.key"; do
+    --cert-file "$FOLDER/agent.crt" --key-file "$FOLDER/agent.key" \
+    --command-key '{{COMMAND_PUBKEY}}' --serial '{{SERIAL}}'; do
     plutil -insert ProgramArguments -string "$arg" -append "$PLIST"
 done
 plutil -insert RunAtLoad -bool true "$PLIST"

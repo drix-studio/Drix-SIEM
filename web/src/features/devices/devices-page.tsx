@@ -11,8 +11,9 @@ import { number } from '@/lib/format'
 import { navigate } from '@/lib/router'
 import { useCan } from '@/lib/auth'
 import { useRequest } from '@/lib/use-request'
+import type { AgentCert } from '@/lib/api'
 import { AddDevice } from './add-device'
-import { DEVICE_COLUMNS } from './device-columns'
+import { deviceColumns } from './device-columns'
 
 export default function DevicesPage() {
   const [query, setQuery] = useState(() => new URLSearchParams())
@@ -20,6 +21,21 @@ export default function DevicesPage() {
   const { data, error, loading } = useRequest(api.devices, query)
   const [adding, setAdding] = useState(false)
   const canManage = useCan()('manage_devices')
+  // Agent certificates, so managed agents can be uninstalled or revoked. Only loaded
+  // for operators who may manage devices; the endpoint requires that permission too.
+  const { data: certs } = useRequest(canManage ? api.agentCerts : empty, query)
+  // For an agent device, its certificate: prefer one still valid, else the newest.
+  const certFor = useMemo(() => {
+    const byName = new Map<string, AgentCert>()
+    for (const cert of certs ?? []) {
+      const kept = byName.get(cert.name)
+      if (!kept || (kept.revoked && !cert.revoked) || (kept.revoked === cert.revoked && cert.issued_at > kept.issued_at)) {
+        byName.set(cert.name, cert)
+      }
+    }
+    return (device: Device) => (device.agent ? byName.get(device.host) : undefined)
+  }, [certs])
+  const columns = useMemo(() => deviceColumns({ canManage, certFor, onChange: refresh }), [canManage, certFor])
   // Quiet devices first: they are the ones that need a look.
   const devices = useMemo(() => [...(data ?? [])].sort((a, b) => Number(b.status === 'quiet') - Number(a.status === 'quiet')), [data])
   const quiet = devices.filter((d) => d.status === 'quiet').length
@@ -47,7 +63,7 @@ export default function DevicesPage() {
       ) : (
         <Panel className={`transition-opacity ${loading && data ? 'opacity-60' : ''}`}>
           {!data && <RowsSkeleton rows={6} />}
-          {devices.length > 0 && <DataTable label="Devices" columns={DEVICE_COLUMNS} rows={devices} rowId={deviceId} onOpen={openEvents} />}
+          {devices.length > 0 && <DataTable label="Devices" columns={columns} rows={devices} rowId={deviceId} onOpen={openEvents} />}
           {data && devices.length === 0 && (
             <EmptyState
               icon={MonitorSmartphoneIcon}
@@ -69,6 +85,9 @@ export default function DevicesPage() {
     </>
   )
 }
+
+/** A fetcher that yields no certificates, for operators who may not manage devices. */
+const empty = (_query: URLSearchParams, _signal: AbortSignal) => Promise.resolve<AgentCert[]>([])
 
 const deviceId = (device: Device) => device.host
 

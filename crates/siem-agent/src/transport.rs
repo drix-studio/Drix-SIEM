@@ -5,8 +5,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, bail};
+use ed25519_dalek::{Signature, VerifyingKey};
 use rustls_pki_types::ServerName;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
 use tokio::sync::mpsc;
 use tokio::time::{sleep, timeout};
@@ -18,11 +19,69 @@ use crate::event::AgentEvent;
 const TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_PAUSE: Duration = Duration::from_secs(60);
 
+/// Lets the agent verify commands the SIEM sends down the collector connection.
+struct CommandAuth {
+    /// The SIEM's public key; commands are signed with the matching private key.
+    verifying: VerifyingKey,
+    /// This device's certificate serial. A command names the serial it is for, so
+    /// one meant for another device is ignored even if its signature is good.
+    serial: String,
+}
+
+impl CommandAuth {
+    /// Whether `line` is a validly signed uninstall command for this device.
+    fn is_uninstall(&self, line: &str) -> bool {
+        let line = line.trim();
+        if line.is_empty() {
+            return false;
+        }
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(line) else {
+            return false;
+        };
+        let command = value.get("command").and_then(|v| v.as_str()).unwrap_or_default();
+        let serial = value.get("serial").and_then(|v| v.as_str()).unwrap_or_default();
+        let issued_at = value.get("issued_at").and_then(serde_json::Value::as_i64).unwrap_or_default();
+        let sig = value.get("sig").and_then(|v| v.as_str()).unwrap_or_default();
+        if command != "uninstall" {
+            return false;
+        }
+        if serial != self.serial {
+            tracing::warn!("ignoring a command addressed to another device");
+            return false;
+        }
+        let Some(sig) = hex_to_bytes(sig).and_then(|b| Signature::from_slice(&b).ok()) else {
+            return false;
+        };
+        // Must match the SIEM's commands module byte for byte.
+        let message = format!("drix-agent-command\n1\n{command}\n{serial}\n{issued_at}");
+        match self.verifying.verify_strict(message.as_bytes(), &sig) {
+            Ok(()) => {
+                tracing::info!("verified an uninstall command from the SIEM");
+                true
+            }
+            Err(_) => {
+                tracing::warn!("a command failed signature verification; ignoring it");
+                false
+            }
+        }
+    }
+}
+
+/// Decodes a lower-case or mixed-case hex string into bytes; None if it is not hex.
+fn hex_to_bytes(hex: &str) -> Option<Vec<u8>> {
+    if !hex.len().is_multiple_of(2) {
+        return None;
+    }
+    (0..hex.len()).step_by(2).map(|i| u8::from_str_radix(hex.get(i..i + 2)?, 16).ok()).collect()
+}
+
 pub struct Transport {
     server: String,
     name: ServerName<'static>,
     tls: TlsConnector,
     host: String,
+    /// Set when the installer supplied a command key and serial.
+    command: Option<CommandAuth>,
 }
 
 impl Transport {
@@ -35,6 +94,7 @@ impl Transport {
         ca_file: &Path,
         cert: Option<(&Path, &Path)>,
         host: String,
+        command: Option<(&str, &str)>,
     ) -> anyhow::Result<Self> {
         // TLS 1.3 with the post-quantum key exchange only: the collector is ours
         // and supports it, so there is no reason to accept anything weaker.
@@ -47,7 +107,21 @@ impl Transport {
         };
         let (name, _port) = server.rsplit_once(':').context("the server must be given as host:port")?;
         let name = ServerName::try_from(name.to_owned()).context("invalid server name")?;
-        Ok(Transport { name, server, tls: TlsConnector::from(Arc::new(config)), host })
+        // A bad key disables commands rather than stopping the agent: sending events
+        // is its main job and must not depend on the command key being well-formed.
+        let command = command.and_then(|(pubkey, serial)| {
+            let key = hex_to_bytes(pubkey)
+                .and_then(|b| <[u8; 32]>::try_from(b).ok())
+                .and_then(|b| VerifyingKey::from_bytes(&b).ok());
+            match key {
+                Some(verifying) => Some(CommandAuth { verifying, serial: serial.to_owned() }),
+                None => {
+                    tracing::warn!("the command key is not a valid ed25519 public key; commands disabled");
+                    None
+                }
+            }
+        });
+        Ok(Transport { name, server, tls: TlsConnector::from(Arc::new(config)), host, command })
     }
 
     /// Runs until every [`crate::queue::Queue`] is gone.
@@ -97,10 +171,14 @@ impl Transport {
         events: &mut mpsc::Receiver<AgentEvent>,
         pending: &mut Option<AgentEvent>,
     ) -> anyhow::Result<()> {
-        let (mut reader, mut writer) = tokio::io::split(stream);
-        let mut nothing = [0; 16];
+        let (reader, mut writer) = tokio::io::split(stream);
+        // The collector normally stays silent; when it does speak, it is a command
+        // line (one per line). Reading lines also notices a hang-up (end of stream).
+        let mut reader = BufReader::new(reader);
+        let mut line = String::new();
         loop {
             if pending.is_none() {
+                line.clear();
                 tokio::select! {
                     event = events.recv() => match event {
                         Some(event) => *pending = Some(event),
@@ -109,9 +187,20 @@ impl Transport {
                             return Ok(());
                         }
                     },
-                    // The collector never answers, so anything here means it hung up.
-                    // Noticing now avoids writing an event into a dead connection.
-                    _ = reader.read(&mut nothing) => bail!("closed by the collector"),
+                    read = reader.read_line(&mut line) => match read {
+                        // End of stream: the collector hung up.
+                        Ok(0) => bail!("closed by the collector"),
+                        Ok(_) => {
+                            if self.command.as_ref().is_some_and(|c| c.is_uninstall(&line)) {
+                                crate::uninstall::perform();
+                                tracing::info!("uninstalling on the SIEM's request; stopping");
+                                std::process::exit(0);
+                            }
+                            // Anything else from the collector is ignored.
+                            continue;
+                        }
+                        Err(error) => return Err(error.into()),
+                    },
                 }
             }
             if let Some(event) = pending.as_ref() {

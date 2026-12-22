@@ -3,8 +3,12 @@
 # Made by the SIEM on {{GENERATED}}. Sends this computer's security events to
 # {{SERVER}} over TLS 1.3 with post-quantum key exchange.
 #
-#   sudo sh install-drix-agent.sh              install or update, and start
-#   sudo sh install-drix-agent.sh --uninstall  remove everything it installed
+#   sudo sh install-drix-agent.sh                        install or update, and start
+#   sudo sh install-drix-agent.sh --uninstall --key KEY  remove everything it installed
+#
+# The uninstall key is per-device; find it in the SIEM under Devices. It stops a
+# user from simply uninstalling the agent. (Someone with root can still remove the
+# files by hand; the key only guards this installer's own uninstall.)
 #
 # It creates a system user "drix-agent" that may read the logs and nothing else,
 # and a systemd service of the same name. Logs: journalctl -u drix-agent
@@ -14,6 +18,11 @@ SERVER='{{SERVER}}'
 BIN=/usr/local/bin/drix-agent
 CONF=/etc/drix-agent
 UNIT=/etc/systemd/system/drix-agent.service
+LIBDIR=/usr/local/lib/drix-agent
+UNINSTALL_UNIT=/etc/systemd/system/drix-agent-uninstall.service
+UNINSTALL_PATH=/etc/systemd/system/drix-agent-uninstall.path
+UNINSTALL_SALT='{{UNINSTALL_SALT}}'
+UNINSTALL_HASH='{{UNINSTALL_HASH}}'
 
 fail() { printf 'Error: %s\n' "$*" >&2; exit 1; }
 
@@ -24,11 +33,22 @@ main() {
 command -v systemctl >/dev/null 2>&1 || fail "this installer needs systemd"
 
 if [ "${1:-}" = "--uninstall" ]; then
-    systemctl disable --now drix-agent 2>/dev/null || true
-    rm -f "$UNIT" "$BIN"
-    rm -rf "$CONF"
-    systemctl daemon-reload
-    userdel drix-agent 2>/dev/null || true
+    # The uninstall key (shown in the SIEM) must match, so a user cannot just remove
+    # the agent. The endpoint keeps only a salted hash, never the key itself.
+    key=""
+    [ "${2:-}" = "--key" ] && key="${3:-}"
+    got=$(printf '%s' "$UNINSTALL_SALT:$key" | sha256sum | cut -d' ' -f1)
+    [ "$got" = "$UNINSTALL_HASH" ] ||
+        fail "wrong or missing --key; find this device's uninstall key in the SIEM under Devices"
+    if [ -x "$LIBDIR/uninstall.sh" ]; then
+        "$LIBDIR/uninstall.sh"
+    else
+        systemctl disable --now drix-agent 2>/dev/null || true
+        rm -f "$UNIT" "$BIN"
+        rm -rf "$CONF"
+        systemctl daemon-reload
+        userdel drix-agent 2>/dev/null || true
+    fi
     echo "The Drix SIEM agent was removed. Events it already sent stay in the SIEM."
     exit 0
 fi
@@ -90,12 +110,17 @@ Wants=network-online.target
 After=network-online.target
 
 [Service]
-ExecStart=$BIN --server $SERVER --ca-file $CONF/ca.crt --cert-file $CONF/agent.crt --key-file $CONF/agent.key
+ExecStart=$BIN --server $SERVER --ca-file $CONF/ca.crt --cert-file $CONF/agent.crt --key-file $CONF/agent.key --command-key {{COMMAND_PUBKEY}} --serial {{SERIAL}}
 User=drix-agent
 Group=drix-agent
 SupplementaryGroups=$GROUPS_LINE
 Restart=always
 RestartSec=5
+# A private, agent-writable runtime directory (/run/drix-agent, cleaned on stop). The
+# agent writes a trigger file here to ask the root uninstall unit to remove it, since
+# it is otherwise unprivileged and cannot remove itself.
+RuntimeDirectory=drix-agent
+RuntimeDirectoryMode=0700
 # It only reads: no privileges, no writable files, no new processes with more rights.
 CapabilityBoundingSet=
 NoNewPrivileges=yes
@@ -121,8 +146,54 @@ SystemCallFilter=@system-service
 WantedBy=multi-user.target
 UNIT
 
+# The uninstall helper (run as root) and the units that let the SIEM trigger it. The
+# agent itself is unprivileged and cannot remove its own files or unit; when the SIEM
+# sends a verified uninstall it writes /run/drix-agent/uninstall, and the path unit
+# below runs the helper as root to do the removal.
+install -d -m 755 "$LIBDIR"
+cat > "$LIBDIR/uninstall.sh" <<'REMOVE'
+#!/bin/sh
+# Removes the Drix SIEM agent and these uninstall units. Root only.
+set -u
+systemctl disable --now drix-agent-uninstall.path 2>/dev/null || true
+systemctl disable --now drix-agent 2>/dev/null || true
+rm -f /etc/systemd/system/drix-agent.service \
+      /etc/systemd/system/drix-agent-uninstall.service \
+      /etc/systemd/system/drix-agent-uninstall.path \
+      /usr/local/bin/drix-agent
+rm -rf /etc/drix-agent
+systemctl daemon-reload 2>/dev/null || true
+userdel drix-agent 2>/dev/null || true
+rm -rf /usr/local/lib/drix-agent
+REMOVE
+chmod 755 "$LIBDIR/uninstall.sh"
+
+cat > "$UNINSTALL_UNIT" <<UNIT
+[Unit]
+Description=Removes the Drix SIEM agent when asked
+
+[Service]
+Type=oneshot
+ExecStart=$LIBDIR/uninstall.sh
+UNIT
+
+cat > "$UNINSTALL_PATH" <<UNIT
+[Unit]
+Description=Watches for a Drix SIEM agent uninstall request
+
+[Path]
+# The agent's RuntimeDirectory (0700) means only the agent user and root can write
+# this, so a normal user cannot trigger a removal.
+PathExists=/run/drix-agent/uninstall
+Unit=drix-agent-uninstall.service
+
+[Install]
+WantedBy=multi-user.target
+UNIT
+
 systemctl daemon-reload
 systemctl enable drix-agent >/dev/null 2>&1
+systemctl enable --now drix-agent-uninstall.path >/dev/null 2>&1
 systemctl restart drix-agent
 
 i=0

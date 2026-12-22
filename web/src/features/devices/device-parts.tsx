@@ -1,5 +1,16 @@
-import { CircleAlertIcon } from 'lucide-react'
-import type { Device } from '@/lib/api'
+import { CircleAlertIcon, KeyIcon, MoreVerticalIcon, ShieldOffIcon, Trash2Icon, XCircleIcon } from 'lucide-react'
+import { type MouseEvent, useState } from 'react'
+import { toast } from 'sonner'
+import { ConfirmDialog } from '@/components/confirm-dialog'
+import { Button } from '@/components/ui/button'
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuSeparator,
+  DropdownMenuTrigger,
+} from '@/components/ui/dropdown-menu'
+import { type AgentCert, api, type Device, errorText } from '@/lib/api'
 import { number } from '@/lib/format'
 
 export function DeviceStatus({ device }: { device: Device }) {
@@ -34,5 +45,108 @@ export function Activity({ hourly }: { hourly: number[] }) {
       </span>
       <span className="text-muted-foreground">{number(total)}</span>
     </span>
+  )
+}
+
+/**
+ * Row actions for an agent device: ask it to uninstall itself (which also revokes
+ * its certificate), copy the device's uninstall key for the local `--uninstall`, or
+ * just revoke. Needs the manage_devices permission, enforced by the API too.
+ */
+export function DeviceActions({ cert, onChange }: { cert: AgentCert; onChange: () => void }) {
+  const [dialog, setDialog] = useState<null | 'uninstall' | 'revoke' | 'cancel'>(null)
+  const [busy, setBusy] = useState(false)
+  const pending = cert.pending_command === 'uninstall'
+
+  const run = async (action: () => Promise<void>, ok: string) => {
+    setBusy(true)
+    try {
+      await action()
+      toast.success(ok)
+      setDialog(null)
+      onChange()
+    } catch (e) {
+      toast.error(errorText(e))
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const copyKey = async () => {
+    if (!cert.uninstall_key) return
+    try {
+      await navigator.clipboard.writeText(cert.uninstall_key)
+      toast.success('Uninstall key copied to the clipboard')
+    } catch {
+      toast.error(`Could not copy; the key is ${cert.uninstall_key}`)
+    }
+  }
+
+  // The row opens the host's events on click; keep action clicks to themselves.
+  const stop = (e: MouseEvent) => e.stopPropagation()
+
+  return (
+    <div onClick={stop}>
+      <DropdownMenu>
+        <DropdownMenuTrigger asChild>
+          <Button variant="ghost" size="icon" aria-label={`Actions for ${cert.name}`} onClick={stop}>
+            <MoreVerticalIcon aria-hidden />
+          </Button>
+        </DropdownMenuTrigger>
+        <DropdownMenuContent align="end" className="w-56">
+          {pending ? (
+            <DropdownMenuItem onSelect={() => setDialog('cancel')}>
+              <XCircleIcon aria-hidden /> Cancel pending uninstall
+            </DropdownMenuItem>
+          ) : (
+            <DropdownMenuItem variant="destructive" onSelect={() => setDialog('uninstall')}>
+              <Trash2Icon aria-hidden /> Uninstall agent…
+            </DropdownMenuItem>
+          )}
+          {cert.uninstall_key && (
+            <DropdownMenuItem onSelect={copyKey}>
+              <KeyIcon aria-hidden /> Copy uninstall key
+            </DropdownMenuItem>
+          )}
+          {!cert.revoked && !pending && (
+            <>
+              <DropdownMenuSeparator />
+              <DropdownMenuItem variant="destructive" onSelect={() => setDialog('revoke')}>
+                <ShieldOffIcon aria-hidden /> Revoke certificate…
+              </DropdownMenuItem>
+            </>
+          )}
+        </DropdownMenuContent>
+      </DropdownMenu>
+      <ConfirmDialog
+        open={dialog === 'uninstall'}
+        onOpenChange={(o) => !o && setDialog(null)}
+        title={`Uninstall the agent on ${cert.name}?`}
+        description="The SIEM asks the agent to remove itself from that machine the next time it connects, and revokes its certificate so it cannot send logs meanwhile. Events it already sent stay in the SIEM. To reinstall later, add the device again."
+        confirmLabel="Uninstall agent"
+        destructive
+        busy={busy}
+        onConfirm={() => run(() => api.uninstallAgent(cert.serial), `Uninstall requested for ${cert.name}`)}
+      />
+      <ConfirmDialog
+        open={dialog === 'revoke'}
+        onOpenChange={(o) => !o && setDialog(null)}
+        title={`Revoke ${cert.name}'s certificate?`}
+        description="The collector stops accepting this agent's logs. The agent stays installed on the machine but can no longer connect. Use Uninstall to also remove it from the machine."
+        confirmLabel="Revoke"
+        destructive
+        busy={busy}
+        onConfirm={() => run(() => api.revokeAgent(cert.serial), `${cert.name} revoked`)}
+      />
+      <ConfirmDialog
+        open={dialog === 'cancel'}
+        onOpenChange={(o) => !o && setDialog(null)}
+        title={`Cancel the uninstall for ${cert.name}?`}
+        description="Removes the pending uninstall so the agent will not act on it when it next connects. The certificate stays revoked; add the device again to bring it back."
+        confirmLabel="Cancel uninstall"
+        busy={busy}
+        onConfirm={() => run(() => api.cancelAgentCommand(cert.serial), `Uninstall cancelled for ${cert.name}`)}
+      />
+    </div>
   )
 }

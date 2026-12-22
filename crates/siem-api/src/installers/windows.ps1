@@ -3,14 +3,17 @@
 # {{SERVER}} over TLS 1.3 with post-quantum key exchange.
 #
 # Unpack the zip file, then in PowerShell as administrator, in that folder:
-#   powershell -ExecutionPolicy Bypass -File .\install-drix-agent.ps1             install or update, and start
-#   powershell -ExecutionPolicy Bypass -File .\install-drix-agent.ps1 -Uninstall  remove it
+#   powershell -ExecutionPolicy Bypass -File .\install-drix-agent.ps1                   install or update, and start
+#   powershell -ExecutionPolicy Bypass -File .\install-drix-agent.ps1 -Uninstall -Key KEY  remove it
+#
+# The uninstall key is per-device; find it in the SIEM under Devices. It stops a
+# user from simply uninstalling the agent.
 #
 # It runs as SYSTEM, because only administrators may read the Security log, from a
 # scheduled task that starts with Windows and restarts it if it stops.
 # Messages: C:\ProgramData\Drix SIEM Agent\agent.log
 #Requires -RunAsAdministrator
-param([switch]$Uninstall)
+param([switch]$Uninstall, [string]$Key)
 $ErrorActionPreference = 'Stop'
 
 $Server = '{{SERVER}}'
@@ -18,6 +21,8 @@ $TaskName = 'Drix SIEM agent'
 $ProgramDir = Join-Path $env:ProgramFiles 'Drix SIEM Agent'
 $DataDir = Join-Path $env:ProgramData 'Drix SIEM Agent'
 $Exe = Join-Path $ProgramDir 'drix-agent.exe'
+$UninstallSalt = '{{UNINSTALL_SALT}}'
+$UninstallHash = '{{UNINSTALL_HASH}}'
 
 function Stop-Agent {
     if (Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue) {
@@ -29,6 +34,13 @@ function Stop-Agent {
 }
 
 if ($Uninstall) {
+    # The uninstall key (shown in the SIEM) must match, so a user cannot just remove
+    # the agent. The endpoint keeps only a salted hash, never the key itself.
+    $bytes = [Text.Encoding]::UTF8.GetBytes("${UninstallSalt}:$Key")
+    $got = ([BitConverter]::ToString([Security.Cryptography.SHA256]::Create().ComputeHash($bytes)) -replace '-', '').ToLowerInvariant()
+    if ($got -ne $UninstallHash) {
+        throw 'Wrong or missing -Key. Find this device''s uninstall key in the SIEM under Devices.'
+    }
     Stop-Agent
     Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $ProgramDir, $DataDir
     Write-Host 'The Drix SIEM agent was removed. Events it already sent stay in the SIEM.'
@@ -64,6 +76,7 @@ foreach ($f in 'drix-agent.crt', 'drix-agent.key') {
 
 $arguments = "--server $Server --ca-file `"$DataDir\ca.crt`"" +
     " --cert-file `"$DataDir\drix-agent.crt`" --key-file `"$DataDir\drix-agent.key`"" +
+    " --command-key {{COMMAND_PUBKEY}} --serial {{SERIAL}}" +
     " --log-file `"$DataDir\agent.log`""
 $action = New-ScheduledTaskAction -Execute $Exe -Argument $arguments
 $trigger = New-ScheduledTaskTrigger -AtStartup

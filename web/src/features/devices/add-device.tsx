@@ -140,7 +140,8 @@ function Steps({ kind, info }: { kind: Kind; info: AgentInfo }) {
             cron and AppArmor changes, Proxmox logins and VM changes, firewall drops, installed packages and open ports.
           </Step>
           <Step n={3}>
-            To remove it: <code className="font-mono">sudo sh {file} --uninstall</code>
+            To remove it later, you need this device's uninstall key (shown on the Devices page once it appears):
+            <code className="font-mono">sudo sh {file} --uninstall --key KEY</code> You can also uninstall it remotely from the Devices page.
           </Step>
         </>
       )}
@@ -153,7 +154,8 @@ function Steps({ kind, info }: { kind: Kind; info: AgentInfo }) {
             XProtect malware scans, and open ports. It starts automatically when you log in.
           </Step>
           <Step n={3}>
-            To remove it: <code className="font-mono">sh {file} --uninstall</code>
+            To remove it later, you need this device's uninstall key (shown on the Devices page once it appears):
+            <code className="font-mono">sh {file} --uninstall --key KEY</code> You can also uninstall it remotely from the Devices page.
           </Step>
         </>
       )}
@@ -166,7 +168,9 @@ function Steps({ kind, info }: { kind: Kind; info: AgentInfo }) {
             Microsoft Defender and suspicious PowerShell, and open ports. It starts with Windows.
           </Step>
           <Step n={3}>
-            To remove it, run the same command with <code className="font-mono">-Uninstall</code> at the end.
+            To remove it later, you need this device's uninstall key (shown on the Devices page once it appears):
+            <code className="font-mono">...install-drix-agent.ps1 -Uninstall -Key KEY</code> You can also uninstall it remotely from
+            the Devices page.
           </Step>
         </>
       )}

@@ -81,9 +81,31 @@ const SCHEMA: &str = "
         issued_at  INTEGER NOT NULL,
         issued_by  TEXT NOT NULL,
         revoked_at INTEGER,
-        revoked_by TEXT
+        revoked_by TEXT,
+        -- The device's uninstall key, shown to operators so they can run the local
+        -- `--uninstall` on the machine itself. Older rows (before this column) are NULL.
+        uninstall_key TEXT
     ) STRICT;
     CREATE INDEX IF NOT EXISTS agent_certs_by_name ON agent_certs (name);
+
+    -- One row per agent that has a command waiting to be delivered. The command is
+    -- relayed to the agent over its existing collector connection; see the commands
+    -- module. 'uninstall' is the only kind. The row stays until the operator clears
+    -- it (delivery is idempotent: an uninstalled agent never reconnects).
+    CREATE TABLE IF NOT EXISTS agent_commands (
+        serial    TEXT PRIMARY KEY REFERENCES agent_certs(serial) ON DELETE CASCADE,
+        kind      TEXT NOT NULL,
+        issued_at INTEGER NOT NULL,
+        issued_by TEXT NOT NULL
+    ) STRICT;
+
+    -- Long-lived signing keys the SIEM holds, by name. 'agent_command' signs the
+    -- commands sent to agents; agents verify with the matching public key baked into
+    -- their installer. The secret is the 32-byte ed25519 seed.
+    CREATE TABLE IF NOT EXISTS signing_keys (
+        name   TEXT PRIMARY KEY,
+        secret BLOB NOT NULL
+    ) STRICT;
 
     CREATE INDEX IF NOT EXISTS alert_activity_by_alert ON alert_activity (alert_id, id);
     CREATE TRIGGER IF NOT EXISTS alert_activity_no_update BEFORE UPDATE ON alert_activity
@@ -133,6 +155,10 @@ pub struct AgentCert {
     pub issued_by: String,
     pub revoked_at: Option<DateTime<Utc>>,
     pub revoked_by: Option<String>,
+    /// The device's uninstall key, for the local `--uninstall`. None on old rows.
+    pub uninstall_key: Option<String>,
+    /// The kind of command waiting for this agent, if any ("uninstall").
+    pub pending_command: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -199,7 +225,21 @@ impl Store {
     fn init(connection: Connection) -> anyhow::Result<Self> {
         connection.execute_batch(SCHEMA).context("creating database schema")?;
         Self::migrate_permissions(&connection).context("setting up permissions")?;
+        Self::migrate_agent_certs(&connection).context("updating agent_certs")?;
         Ok(Store(Arc::new(Mutex::new(connection))))
+    }
+
+    /// Adds the `uninstall_key` column to databases made before remote uninstall.
+    fn migrate_agent_certs(db: &Connection) -> rusqlite::Result<()> {
+        let has_column = db
+            .prepare("SELECT 1 FROM pragma_table_info('agent_certs') WHERE name = 'uninstall_key'")?
+            .query_row([], |_| Ok(()))
+            .optional()?
+            .is_some();
+        if !has_column {
+            db.execute("ALTER TABLE agent_certs ADD COLUMN uninstall_key TEXT", [])?;
+        }
+        Ok(())
     }
 
     /// Keeps the built-in roles (now presets) in step with the code, and moves a
@@ -643,24 +683,35 @@ impl Store {
         .await
     }
 
-    pub async fn record_agent_cert(&self, serial: &str, name: &str, issued_by: &str) -> anyhow::Result<()> {
+    pub async fn record_agent_cert(
+        &self,
+        serial: &str,
+        name: &str,
+        issued_by: &str,
+        uninstall_key: Option<&str>,
+    ) -> anyhow::Result<()> {
         let (serial, name, by) = (serial.to_owned(), name.to_owned(), issued_by.to_owned());
+        let key = uninstall_key.map(str::to_owned);
         self.run(move |db| {
             db.execute(
-                "INSERT INTO agent_certs (serial, name, issued_at, issued_by) VALUES (?1, ?2, ?3, ?4)",
-                params![serial, name, Utc::now().timestamp(), by],
+                "INSERT INTO agent_certs (serial, name, issued_at, issued_by, uninstall_key)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![serial, name, Utc::now().timestamp(), by, key],
             )
         })
         .await
         .map(drop)
     }
 
-    /// Every issued certificate, newest first.
+    /// Every issued certificate, newest first, each with its pending command if any.
     pub async fn agent_certs(&self) -> anyhow::Result<Vec<AgentCert>> {
         self.run(|db| {
             db.prepare(
-                "SELECT serial, name, issued_at, issued_by, revoked_at, revoked_by
-                 FROM agent_certs ORDER BY issued_at DESC",
+                "SELECT c.serial, c.name, c.issued_at, c.issued_by, c.revoked_at, c.revoked_by,
+                        c.uninstall_key, q.kind
+                 FROM agent_certs c
+                 LEFT JOIN agent_commands q ON q.serial = c.serial
+                 ORDER BY c.issued_at DESC",
             )?
             .query_map([], |row| {
                 Ok(AgentCert {
@@ -670,11 +721,81 @@ impl Store {
                     issued_by: row.get(3)?,
                     revoked_at: row.get::<_, Option<i64>>(4)?.and_then(|t| DateTime::from_timestamp(t, 0)),
                     revoked_by: row.get(5)?,
+                    uninstall_key: row.get(6)?,
+                    pending_command: row.get(7)?,
                 })
             })?
             .collect()
         })
         .await
+    }
+
+    /// Queues a command for an agent. Replaces any command already waiting for it.
+    /// Returns false if the serial is unknown.
+    pub async fn queue_agent_command(
+        &self,
+        serial: &str,
+        kind: &str,
+        by: &str,
+    ) -> anyhow::Result<bool> {
+        let (serial, kind, by) = (serial.to_owned(), kind.to_owned(), by.to_owned());
+        self.run(move |db| {
+            // The foreign key makes this fail if the serial is unknown.
+            let changed = db.execute(
+                "INSERT INTO agent_commands (serial, kind, issued_at, issued_by) VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT(serial) DO UPDATE SET kind = ?2, issued_at = ?3, issued_by = ?4",
+                params![serial, kind, Utc::now().timestamp(), by],
+            );
+            match changed {
+                Ok(_) => Ok(true),
+                Err(rusqlite::Error::SqliteFailure(e, _))
+                    if e.code == rusqlite::ErrorCode::ConstraintViolation =>
+                {
+                    Ok(false)
+                }
+                Err(e) => Err(e),
+            }
+        })
+        .await
+    }
+
+    /// Clears an agent's waiting command. Returns false if there was none.
+    pub async fn clear_agent_command(&self, serial: &str) -> anyhow::Result<bool> {
+        let serial = serial.to_owned();
+        self.run(move |db| {
+            Ok(db.execute("DELETE FROM agent_commands WHERE serial = ?1", [serial])? == 1)
+        })
+        .await
+    }
+
+    /// Every waiting command, as (serial, kind, issued_at). For the command files
+    /// the collector relays.
+    pub async fn agent_commands(&self) -> anyhow::Result<Vec<(String, String, i64)>> {
+        self.run(|db| {
+            db.prepare("SELECT serial, kind, issued_at FROM agent_commands ORDER BY serial")?
+                .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
+                .collect()
+        })
+        .await
+    }
+
+    /// The 32-byte ed25519 seed of a named signing key, creating it on first use.
+    pub async fn signing_seed(&self, name: &str, create: [u8; 32]) -> anyhow::Result<[u8; 32]> {
+        let name = name.to_owned();
+        self.run(move |db| {
+            db.execute(
+                "INSERT INTO signing_keys (name, secret) VALUES (?1, ?2) ON CONFLICT(name) DO NOTHING",
+                params![name, create.as_slice()],
+            )?;
+            let secret: Vec<u8> =
+                db.query_row("SELECT secret FROM signing_keys WHERE name = ?1", [name], |r| r.get(0))?;
+            Ok(secret)
+        })
+        .await
+        .and_then(|secret| {
+            <[u8; 32]>::try_from(secret.as_slice())
+                .map_err(|_| anyhow::anyhow!("stored signing key is not 32 bytes"))
+        })
     }
 
     /// Marks a certificate revoked. Returns false if unknown or already revoked.

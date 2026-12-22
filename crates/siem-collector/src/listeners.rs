@@ -16,10 +16,10 @@ use chrono::{DateTime, Utc};
 use futures_util::StreamExt;
 use siem_schema::Transport;
 use socket2::{Domain, Protocol, Socket, Type};
-use tokio::io::AsyncRead;
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, UdpSocket};
 use tokio::sync::{Semaphore, mpsc};
-use tokio::time::{sleep, timeout};
+use tokio::time::{interval, sleep, timeout};
 use tokio_rustls::TlsAcceptor;
 use tokio_util::codec::FramedRead;
 use tokio_util::sync::CancellationToken;
@@ -55,6 +55,9 @@ pub struct Shared {
     pub connections: TaskTracker,
     /// File of revoked agent-certificate serials; a revoked agent is refused.
     pub revocation_file: Option<Arc<std::path::PathBuf>>,
+    /// Directory of per-serial command files the API writes; each is relayed to the
+    /// matching agent over its connection. See the API's commands module.
+    pub command_dir: Option<Arc<std::path::PathBuf>>,
 }
 
 // --- UDP -----------------------------------------------------------------------
@@ -150,7 +153,7 @@ pub async fn run_tcp(listener: TcpListener, tls: Option<TlsAcceptor>, shared: Sh
         shared.connections.spawn(async move {
             let _slot = slot;
             let result = match tls {
-                None => read_stream(stream, sender, Transport::Tcp, None, &conn).await,
+                None => read_stream(stream, sender, Transport::Tcp, None, None, &conn).await,
                 Some(acceptor) => {
                     // Without a time limit, idle half-open handshakes would use up
                     // every connection slot.
@@ -171,8 +174,11 @@ pub async fn run_tcp(listener: TcpListener, tls: Option<TlsAcceptor>, shared: Sh
                                 tracing::warn!(%sender, serial, "refused a revoked agent certificate");
                                 Err(io::Error::new(io::ErrorKind::PermissionDenied, "certificate revoked"))
                             } else {
-                                let name = identity.map(|(name, _)| Arc::<str>::from(name));
-                                read_stream(stream, sender, Transport::Tls, name, &conn).await
+                                let (name, serial) = match identity {
+                                    Some((name, serial)) => (Some(Arc::<str>::from(name)), Some(serial)),
+                                    None => (None, None),
+                                };
+                                read_stream(stream, sender, Transport::Tls, name, serial, &conn).await
                             }
                         }
                         Ok(Err(error)) => Err(error),
@@ -188,16 +194,35 @@ pub async fn run_tcp(listener: TcpListener, tls: Option<TlsAcceptor>, shared: Sh
 }
 
 async fn read_stream(
-    stream: impl AsyncRead + Unpin,
+    stream: impl AsyncRead + AsyncWrite + Unpin,
     sender: IpAddr,
     transport: Transport,
     identity: Option<Arc<str>>,
+    serial: Option<String>,
     shared: &Shared,
 ) -> io::Result<()> {
-    let mut frames = FramedRead::new(stream, SyslogFraming::new(shared.limits.max_message_bytes));
+    // Read frames from one half while sending any waiting command on the other.
+    let (read_half, mut write_half) = tokio::io::split(stream);
+    let mut frames = FramedRead::new(read_half, SyslogFraming::new(shared.limits.max_message_bytes));
+    // Agents with a serial are checked for a waiting command, at connect and then
+    // now and again in case one is queued while they stay connected. Sent at most
+    // once per connection; acting on it (uninstall) drops the connection anyway.
+    let deliver = serial.is_some() && shared.command_dir.is_some();
+    let mut poll = interval(Duration::from_secs(15));
+    let mut delivered = false;
     loop {
         let next = tokio::select! {
             () = shared.shutdown.cancelled() => return Ok(()),
+            _ = poll.tick(), if deliver && !delivered => {
+                if let Some(command) = pending_command(shared, serial.as_deref()).await {
+                    write_half.write_all(&command).await?;
+                    write_half.write_all(b"\n").await?;
+                    write_half.flush().await?;
+                    delivered = true;
+                    tracing::info!(%sender, "relayed a command to an agent");
+                }
+                continue;
+            }
             next = timeout(shared.limits.idle_timeout(), frames.next()) => next,
         };
         let Frame { data, truncated } = match next {
@@ -215,6 +240,21 @@ async fn read_stream(
         if shared.queue.send(line).await.is_err() {
             return Ok(()); // shutting down
         }
+    }
+}
+
+/// The signed command waiting for `serial`, if any (the file named by the serial in
+/// the command directory). Only plain-hex serials are looked up, so a crafted name
+/// cannot escape the directory.
+async fn pending_command(shared: &Shared, serial: Option<&str>) -> Option<Vec<u8>> {
+    let dir = shared.command_dir.as_deref()?;
+    let serial = serial?;
+    if serial.is_empty() || !serial.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    match tokio::fs::read(dir.join(serial)).await {
+        Ok(bytes) if !bytes.is_empty() => Some(bytes),
+        _ => None,
     }
 }
 
