@@ -1,5 +1,5 @@
 import type { AuditEntry } from '@/lib/api'
-import { link } from '@/lib/router'
+import { navigate } from '@/lib/router'
 import { describeDetail, searchUrl } from './describe'
 
 /** What the action was about. Searches are links that repeat them. */
@@ -8,7 +8,18 @@ export function AuditDetail({ entry }: { entry: AuditEntry }) {
   const url = searchUrl(entry)
   if (!url) return text
   return (
-    <a {...link(url)} title="Repeat this search" className="value-link rounded-sm">
+    <a
+      href={url}
+      title="Repeat this search"
+      className="value-link rounded-sm"
+      onClick={(e) => {
+        // Keep the row click (which opens the side panel) from firing as well.
+        e.stopPropagation()
+        if (e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return
+        e.preventDefault()
+        navigate(url)
+      }}
+    >
       {text}
     </a>
   )

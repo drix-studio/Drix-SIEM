@@ -20,14 +20,19 @@ import { navigate, useSearch } from '@/lib/router'
 import { useOlder } from '@/lib/use-older'
 import { useRequest } from '@/lib/use-request'
 import { AUDIT_COLUMNS } from './audit-columns'
+import { AuditDetails } from './audit-details'
 import { ACTIONS, actionName } from './describe'
 
 export default function AuditPage() {
   const search = useSearch()
   const [current, setCurrent] = useState(() => ({ search, query: auditQuery(search) }))
   const { query } = current
+  const [selected, setSelected] = useState<AuditEntry | null>(null)
   // A new query object, even with the same content, makes the page load again.
-  const refresh = () => setCurrent({ search, query: auditQuery(search) })
+  const refresh = () => {
+    setSelected(null)
+    setCurrent({ search, query: auditQuery(search) })
+  }
   if (current.search !== search) refresh()
   const { data, error, loading } = useRequest(api.audit, query)
   const older = useOlder(query, data?.next_before ?? null, fetchOlder)
@@ -60,7 +65,15 @@ export default function AuditPage() {
         <Panel className={`transition-opacity ${loading && data ? 'opacity-60' : ''}`}>
           {!data && <RowsSkeleton rows={14} />}
           {entries.length > 0 && (
-            <DataTable label="Audit log, newest first" columns={AUDIT_COLUMNS} rows={entries} rowId={entryId} groupBy={entryDay} />
+            <DataTable
+              label="Audit log, newest first"
+              columns={AUDIT_COLUMNS}
+              rows={entries}
+              rowId={entryId}
+              selected={selected ? entryId(selected) : undefined}
+              onOpen={setSelected}
+              groupBy={entryDay}
+            />
           )}
           {data && entries.length === 0 && (
             <EmptyState
@@ -85,6 +98,7 @@ export default function AuditPage() {
           )}
         </Panel>
       )}
+      <AuditDetails entries={entries} entry={selected} onChange={setSelected} />
     </>
   )
 }
