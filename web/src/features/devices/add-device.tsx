@@ -131,7 +131,7 @@ function Steps({ kind, info }: { kind: Kind; info: AgentInfo }) {
           </Button>
         </span>
       </Step>
-      {system !== 'windows' && <OneCommandInstall system={system} server={server} name={name.trim()} />}
+      <OneCommandInstall system={system} server={server} name={name.trim()} />
       {system === 'linux' && (
         <>
           <Step n={2}>
@@ -239,13 +239,36 @@ function ServerChoice(props: { servers: string[]; usable: string[]; value: strin
   )
 }
 
+/** The one-command install for each system, given the token download URL. */
+function installCommand(system: 'linux' | 'macos' | 'windows', url: string): string {
+  if (system === 'windows') {
+    // curl.exe (not Invoke-WebRequest: Windows PowerShell's .NET has no TLS 1.3),
+    // then unpack and run the installer. Run it in an elevated PowerShell.
+    return (
+      `curl.exe -fsSLk "${url}" -o $env:TEMP\\drix-agent.zip; ` +
+      `Expand-Archive -Force $env:TEMP\\drix-agent.zip $env:TEMP\\drix-agent; ` +
+      `& "$env:TEMP\\drix-agent\\install-drix-agent.ps1"`
+    )
+  }
+  const run = system === 'macos' ? 'sh' : 'sudo sh'
+  return `curl -fsSLk "${url}" -o drix-agent.sh && ${run} drix-agent.sh`
+}
+
 /**
- * Builds a one-time curl command that installs the agent without downloading the
- * file by hand. The token is minted on demand, fixes this system/server/name, works
- * once and expires in 15 minutes. `-k` skips the TLS check because a fresh endpoint
- * does not have this SIEM's CA yet; see the note below.
+ * Builds a one-time install command that fetches the agent with curl instead of a
+ * manual download. The token is minted on demand, fixes this system/server/name,
+ * works once and expires in 15 minutes. `-k` skips the TLS check because a fresh
+ * endpoint does not have this SIEM's CA yet; see the note below.
  */
-function OneCommandInstall({ system, server, name }: { system: 'linux' | 'macos'; server: string; name: string }) {
+function OneCommandInstall({
+  system,
+  server,
+  name,
+}: {
+  system: 'linux' | 'macos' | 'windows'
+  server: string
+  name: string
+}) {
   const [command, setCommand] = useState<string | null>(null)
   const [busy, setBusy] = useState(false)
 
@@ -253,9 +276,7 @@ function OneCommandInstall({ system, server, name }: { system: 'linux' | 'macos'
     setBusy(true)
     try {
       const { token } = await api.installToken(system, server, name)
-      const url = `${window.location.origin}/api/agent/install?token=${token}`
-      const run = system === 'macos' ? 'sh' : 'sudo sh'
-      setCommand(`curl -fsSLk "${url}" -o drix-agent.sh && ${run} drix-agent.sh`)
+      setCommand(installCommand(system, `${window.location.origin}/api/agent/install?token=${token}`))
     } catch (e) {
       toast.error(errorText(e))
     } finally {
@@ -269,7 +290,8 @@ function OneCommandInstall({ system, server, name }: { system: 'linux' | 'macos'
         <TerminalIcon className="size-3" />
       </span>
       <div className="leading-5">
-        Or install with one command on the machine — no download or copy needed:
+        Or install with one command on the machine — no download or copy needed
+        {system === 'windows' && ', in an elevated PowerShell (Windows 11 or Server 2022+)'}:
         {command ? (
           <>
             <Command text={command} />
