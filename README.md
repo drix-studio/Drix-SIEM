@@ -29,6 +29,10 @@ handling and a list of every device that sends logs.
 Every connection in the picture is TLS 1.3 with post-quantum key exchange; see
 [Encryption](#encryption).
 
+> **Full documentation** is in [`docs/`](docs/README.md): getting started, architecture,
+> sending logs, managing devices, using the dashboard, alerts and rules, accounts and
+> permissions, operations, and the security model. This README is the one-page overview.
+
 ## Quick start
 
 You need Docker with Compose and `openssl`.
