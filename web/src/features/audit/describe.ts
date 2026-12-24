@@ -18,6 +18,11 @@ export const ACTIONS: Record<string, string> = {
   'alert.update': 'Handle alert',
   'devices.view': 'View devices',
   'agent.download': 'Download agent',
+  'agent.enroll': 'Enrol device',
+  'agent.install_token': 'Make install link',
+  'agent.revoke': 'Revoke certificate',
+  'agent.uninstall': 'Uninstall agent',
+  'agent.cancel_command': 'Cancel command',
 }
 
 export const actionName = (action: string) => ACTIONS[action] ?? action

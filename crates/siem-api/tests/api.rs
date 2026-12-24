@@ -640,9 +640,10 @@ async fn installers_contain_the_agent_the_ca_and_a_certified_address() {
         (0..sig_hex.len()).step_by(2).map(|i| u8::from_str_radix(&sig_hex[i..i + 2], 16).unwrap()).collect();
     let signature = ed25519_dalek::Signature::from_slice(&sig_bytes).unwrap();
     use ed25519_dalek::Verifier;
-    let good = format!("drix-agent-command\n1\nuninstall\n{mac_serial}\n{issued_at}");
+    // Format version 2: the empty field is the command's argument (none for uninstall).
+    let good = format!("drix-agent-command\n2\nuninstall\n{mac_serial}\n\n{issued_at}");
     assert!(key.verifying_key().verify(good.as_bytes(), &signature).is_ok());
-    let wrong = format!("drix-agent-command\n1\nuninstall\n{serial}\n{issued_at}");
+    let wrong = format!("drix-agent-command\n2\nuninstall\n{serial}\n\n{issued_at}");
     assert!(key.verifying_key().verify(wrong.as_bytes(), &signature).is_err());
     // It is revoked as well, and the Devices list shows the pending command and the
     // per-device uninstall key.

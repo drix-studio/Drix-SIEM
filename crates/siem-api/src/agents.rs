@@ -299,7 +299,7 @@ pub async fn uninstall(
 ) -> Result<axum::http::StatusCode, ApiError> {
     user.require(crate::perm::Permission::ManageDevices)?;
     let config = state.agents.as_ref().ok_or(ApiError::NotFound)?;
-    if !state.store.queue_agent_command(&serial, crate::commands::UNINSTALL, &user.username).await? {
+    if !state.store.queue_agent_command(&serial, crate::commands::UNINSTALL, "", &user.username).await? {
         return Err(ApiError::NotFound);
     }
     // Revoke as well; it may already be revoked, which is fine.
@@ -334,6 +334,28 @@ pub async fn cancel_command(
         .store
         .audit(&user.username, &user.ip.to_string(), "agent.cancel_command", "success", json!({ "serial": serial }))
         .await?;
+    Ok(axum::http::StatusCode::NO_CONTENT)
+}
+
+/// Queues a response command for an agent, rewrites the files the collector relays,
+/// and records it in the audit log. Shared by kill, isolate and unisolate.
+async fn queue_response(
+    state: &Arc<AppState>,
+    user: &CurrentUser,
+    serial: &str,
+    kind: &str,
+    arg: &str,
+    action: &'static str,
+    detail: serde_json::Value,
+) -> Result<axum::http::StatusCode, ApiError> {
+    let config = state.agents.as_ref().ok_or(ApiError::NotFound)?;
+    if !state.store.queue_agent_command(serial, kind, arg, &user.username).await? {
+        return Err(ApiError::NotFound);
+    }
+    let key = crate::commands::signing_key(&state.store).await?;
+    let dir = crate::commands::command_dir(&config.revocation_file);
+    crate::commands::write_command_files(&state.store, &dir, &key).await?;
+    state.store.audit(&user.username, &user.ip.to_string(), action, "success", detail).await?;
     Ok(axum::http::StatusCode::NO_CONTENT)
 }
 

@@ -90,11 +90,14 @@ const SCHEMA: &str = "
 
     -- One row per agent that has a command waiting to be delivered. The command is
     -- relayed to the agent over its existing collector connection; see the commands
-    -- module. 'uninstall' is the only kind. The row stays until the operator clears
-    -- it (delivery is idempotent: an uninstalled agent never reconnects).
+    -- module. Kinds: 'uninstall', 'kill' (arg = PID), 'isolate', 'unisolate'. The row
+    -- stays until the operator clears it or replaces it with another; the agent guards
+    -- against acting twice on the same command (by its issued_at and a freshness
+    -- window), so re-delivery on reconnect is safe.
     CREATE TABLE IF NOT EXISTS agent_commands (
         serial    TEXT PRIMARY KEY REFERENCES agent_certs(serial) ON DELETE CASCADE,
         kind      TEXT NOT NULL,
+        arg       TEXT NOT NULL DEFAULT '',
         issued_at INTEGER NOT NULL,
         issued_by TEXT NOT NULL
     ) STRICT;
@@ -249,7 +252,22 @@ impl Store {
         connection.execute_batch(SCHEMA).context("creating database schema")?;
         Self::migrate_permissions(&connection).context("setting up permissions")?;
         Self::migrate_agent_certs(&connection).context("updating agent_certs")?;
+        Self::migrate_agent_commands(&connection).context("updating agent_commands")?;
         Ok(Store(Arc::new(Mutex::new(connection))))
+    }
+
+    /// Adds the `arg` column to databases made before response commands (kill, which
+    /// carries a PID). Older rows default to an empty argument.
+    fn migrate_agent_commands(db: &Connection) -> rusqlite::Result<()> {
+        let has_column = db
+            .prepare("SELECT 1 FROM pragma_table_info('agent_commands') WHERE name = 'arg'")?
+            .query_row([], |_| Ok(()))
+            .optional()?
+            .is_some();
+        if !has_column {
+            db.execute("ALTER TABLE agent_commands ADD COLUMN arg TEXT NOT NULL DEFAULT ''", [])?;
+        }
+        Ok(())
     }
 
     /// Adds the `uninstall_key` column to databases made before remote uninstall.
@@ -754,20 +772,22 @@ impl Store {
     }
 
     /// Queues a command for an agent. Replaces any command already waiting for it.
+    /// `arg` carries the command's parameter (the PID for `kill`, empty otherwise).
     /// Returns false if the serial is unknown.
     pub async fn queue_agent_command(
         &self,
         serial: &str,
         kind: &str,
+        arg: &str,
         by: &str,
     ) -> anyhow::Result<bool> {
-        let (serial, kind, by) = (serial.to_owned(), kind.to_owned(), by.to_owned());
+        let (serial, kind, arg, by) = (serial.to_owned(), kind.to_owned(), arg.to_owned(), by.to_owned());
         self.run(move |db| {
             // The foreign key makes this fail if the serial is unknown.
             let changed = db.execute(
-                "INSERT INTO agent_commands (serial, kind, issued_at, issued_by) VALUES (?1, ?2, ?3, ?4)
-                 ON CONFLICT(serial) DO UPDATE SET kind = ?2, issued_at = ?3, issued_by = ?4",
-                params![serial, kind, Utc::now().timestamp(), by],
+                "INSERT INTO agent_commands (serial, kind, arg, issued_at, issued_by) VALUES (?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT(serial) DO UPDATE SET kind = ?2, arg = ?3, issued_at = ?4, issued_by = ?5",
+                params![serial, kind, arg, Utc::now().timestamp(), by],
             );
             match changed {
                 Ok(_) => Ok(true),
@@ -791,12 +811,12 @@ impl Store {
         .await
     }
 
-    /// Every waiting command, as (serial, kind, issued_at). For the command files
+    /// Every waiting command, as (serial, kind, arg, issued_at). For the command files
     /// the collector relays.
-    pub async fn agent_commands(&self) -> anyhow::Result<Vec<(String, String, i64)>> {
+    pub async fn agent_commands(&self) -> anyhow::Result<Vec<(String, String, String, i64)>> {
         self.run(|db| {
-            db.prepare("SELECT serial, kind, issued_at FROM agent_commands ORDER BY serial")?
-                .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
+            db.prepare("SELECT serial, kind, arg, issued_at FROM agent_commands ORDER BY serial")?
+                .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)))?
                 .collect()
         })
         .await

@@ -18,8 +18,14 @@ use crate::store::Store;
 
 /// The name of the signing key in the store.
 pub const SIGNING_KEY: &str = "agent_command";
-/// The only command kind so far.
+/// Remove the agent from its machine.
 pub const UNINSTALL: &str = "uninstall";
+/// Kill a process on the agent's machine (arg = PID).
+pub const KILL: &str = "kill";
+/// Cut the machine off the network, leaving only the SIEM reachable.
+pub const ISOLATE: &str = "isolate";
+/// Restore normal networking after an isolate.
+pub const UNISOLATE: &str = "unisolate";
 
 /// Loads the agent-command signing key, generating it on first use.
 pub async fn signing_key(store: &Store) -> anyhow::Result<SigningKey> {
@@ -36,9 +42,10 @@ pub fn public_key_hex(key: &SigningKey) -> String {
 
 /// The bytes that are signed: a fixed label and the command fields, newline-joined.
 /// The agent rebuilds this exactly, so the format must not change without a version
-/// bump in the `v` field.
-fn message(kind: &str, serial: &str, issued_at: i64) -> Vec<u8> {
-    format!("drix-agent-command\n1\n{kind}\n{serial}\n{issued_at}").into_bytes()
+/// bump in the `v` field. `arg` is the command's parameter (the PID for `kill`), empty
+/// for commands that take none.
+fn message(kind: &str, serial: &str, arg: &str, issued_at: i64) -> Vec<u8> {
+    format!("drix-agent-command\n2\n{kind}\n{serial}\n{arg}\n{issued_at}").into_bytes()
 }
 
 #[derive(Serialize)]
@@ -46,16 +53,17 @@ struct Signed<'a> {
     v: u8,
     command: &'a str,
     serial: &'a str,
+    arg: &'a str,
     issued_at: i64,
     /// ed25519 signature over [`message`], lower-case hex.
     sig: String,
 }
 
 /// One signed command line (JSON, no trailing newline).
-pub fn sign(key: &SigningKey, kind: &str, serial: &str, issued_at: i64) -> String {
-    let sig = key.sign(&message(kind, serial, issued_at));
+pub fn sign(key: &SigningKey, kind: &str, serial: &str, arg: &str, issued_at: i64) -> String {
+    let sig = key.sign(&message(kind, serial, arg, issued_at));
     let sig = sig.to_bytes().iter().map(|b| format!("{b:02x}")).collect();
-    let signed = Signed { v: 1, command: kind, serial, issued_at, sig };
+    let signed = Signed { v: 2, command: kind, serial, arg, issued_at, sig };
     serde_json::to_string(&signed).unwrap_or_default()
 }
 
@@ -71,7 +79,7 @@ pub async fn write_command_files(store: &Store, dir: &Path, key: &SigningKey) ->
     std::fs::create_dir_all(dir).map_err(anyhow::Error::from)?;
     let commands = store.agent_commands().await?;
     let mut wanted = std::collections::HashSet::new();
-    for (serial, kind, issued_at) in &commands {
+    for (serial, kind, arg, issued_at) in &commands {
         // Only plain hex serials become file names, so a command can never escape the
         // directory. Issued serials are 128-bit hex, so this never rejects a real one.
         if serial.is_empty() || !serial.bytes().all(|b| b.is_ascii_hexdigit()) {
@@ -79,7 +87,7 @@ pub async fn write_command_files(store: &Store, dir: &Path, key: &SigningKey) ->
             continue;
         }
         wanted.insert(serial.clone());
-        let body = sign(key, kind, serial, *issued_at);
+        let body = sign(key, kind, serial, arg, *issued_at);
         let path = dir.join(serial);
         let tmp = path.with_extension("tmp");
         std::fs::write(&tmp, body).map_err(anyhow::Error::from)?;
@@ -109,10 +117,11 @@ mod tests {
     #[test]
     fn a_signed_command_verifies_with_the_public_key() {
         let key = SigningKey::from_bytes(&[7u8; 32]);
-        let line = sign(&key, UNINSTALL, "ab12", 1_700_000_000);
+        let line = sign(&key, KILL, "ab12", "4242", 1_700_000_000);
         let value: serde_json::Value = serde_json::from_str(&line).unwrap();
-        assert_eq!(value["command"], "uninstall");
+        assert_eq!(value["command"], "kill");
         assert_eq!(value["serial"], "ab12");
+        assert_eq!(value["arg"], "4242");
 
         // What the agent does: rebuild the message and check the signature.
         let pk: [u8; 32] = {
@@ -126,9 +135,11 @@ mod tests {
             (0..sig_hex.len()).step_by(2).map(|i| u8::from_str_radix(&sig_hex[i..i + 2], 16).unwrap()).collect();
         let verifying = VerifyingKey::from_bytes(&pk).unwrap();
         let signature = Signature::from_slice(&sig).unwrap();
-        verifying.verify(&message(UNINSTALL, "ab12", 1_700_000_000), &signature).unwrap();
+        verifying.verify(&message(KILL, "ab12", "4242", 1_700_000_000), &signature).unwrap();
 
         // A different serial must not verify against this signature.
-        assert!(verifying.verify(&message(UNINSTALL, "ffff", 1_700_000_000), &signature).is_err());
+        assert!(verifying.verify(&message(KILL, "ffff", "4242", 1_700_000_000), &signature).is_err());
+        // Nor a different argument (a different PID).
+        assert!(verifying.verify(&message(KILL, "ab12", "9999", 1_700_000_000), &signature).is_err());
     }
 }

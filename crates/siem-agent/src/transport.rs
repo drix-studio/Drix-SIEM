@@ -2,9 +2,11 @@
 
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicI64, Ordering};
 use std::time::Duration;
 
 use anyhow::{Context, bail};
+use chrono::Utc;
 use ed25519_dalek::{Signature, VerifyingKey};
 use rustls_pki_types::ServerName;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -19,6 +21,14 @@ use crate::event::AgentEvent;
 const TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_PAUSE: Duration = Duration::from_secs(60);
 
+/// A verified command from the SIEM.
+struct Command {
+    /// "uninstall", "kill", "isolate" or "unisolate".
+    kind: String,
+    /// The command's parameter (the PID for "kill"), empty for the rest.
+    arg: String,
+}
+
 /// Lets the agent verify commands the SIEM sends down the collector connection.
 struct CommandAuth {
     /// The SIEM's public key; commands are signed with the matching private key.
@@ -26,44 +36,48 @@ struct CommandAuth {
     /// This device's certificate serial. A command names the serial it is for, so
     /// one meant for another device is ignored even if its signature is good.
     serial: String,
+    /// The `issued_at` of the last command acted on, so the same command is not run
+    /// twice (the collector re-sends it on each reconnect).
+    last_acted: AtomicI64,
 }
 
 impl CommandAuth {
-    /// Whether `line` is a validly signed uninstall command for this device.
-    fn is_uninstall(&self, line: &str) -> bool {
+    /// The command in `line` if it is validly signed for this device and has not been
+    /// acted on already. None otherwise.
+    fn verify(&self, line: &str) -> Option<Command> {
         let line = line.trim();
         if line.is_empty() {
-            return false;
+            return None;
         }
-        let Ok(value) = serde_json::from_str::<serde_json::Value>(line) else {
-            return false;
-        };
+        let value = serde_json::from_str::<serde_json::Value>(line).ok()?;
         let command = value.get("command").and_then(|v| v.as_str()).unwrap_or_default();
         let serial = value.get("serial").and_then(|v| v.as_str()).unwrap_or_default();
+        let arg = value.get("arg").and_then(|v| v.as_str()).unwrap_or_default();
         let issued_at = value.get("issued_at").and_then(serde_json::Value::as_i64).unwrap_or_default();
         let sig = value.get("sig").and_then(|v| v.as_str()).unwrap_or_default();
-        if command != "uninstall" {
-            return false;
-        }
         if serial != self.serial {
             tracing::warn!("ignoring a command addressed to another device");
-            return false;
+            return None;
         }
-        let Some(sig) = hex_to_bytes(sig).and_then(|b| Signature::from_slice(&b).ok()) else {
-            return false;
-        };
-        // Must match the SIEM's commands module byte for byte.
-        let message = format!("drix-agent-command\n1\n{command}\n{serial}\n{issued_at}");
-        match self.verifying.verify_strict(message.as_bytes(), &sig) {
-            Ok(()) => {
-                tracing::info!("verified an uninstall command from the SIEM");
-                true
-            }
-            Err(_) => {
-                tracing::warn!("a command failed signature verification; ignoring it");
-                false
-            }
+        let sig = hex_to_bytes(sig).and_then(|b| Signature::from_slice(&b).ok())?;
+        // Must match the SIEM's commands module byte for byte (format version 2).
+        let message = format!("drix-agent-command\n2\n{command}\n{serial}\n{arg}\n{issued_at}");
+        if self.verifying.verify_strict(message.as_bytes(), &sig).is_err() {
+            tracing::warn!("a command failed signature verification; ignoring it");
+            return None;
         }
+        // Do not act twice on the same command, and ignore a stale "kill" (its PID may
+        // since have been reused). Other kinds are idempotent, so they need no window.
+        if issued_at <= self.last_acted.load(Ordering::Relaxed) {
+            return None;
+        }
+        if command == "kill" && (Utc::now().timestamp() - issued_at).abs() > 600 {
+            tracing::warn!("ignoring a stale kill command");
+            return None;
+        }
+        self.last_acted.store(issued_at, Ordering::Relaxed);
+        tracing::info!(command, "verified a command from the SIEM");
+        Some(Command { kind: command.to_owned(), arg: arg.to_owned() })
     }
 }
 
@@ -114,7 +128,11 @@ impl Transport {
                 .and_then(|b| <[u8; 32]>::try_from(b).ok())
                 .and_then(|b| VerifyingKey::from_bytes(&b).ok());
             match key {
-                Some(verifying) => Some(CommandAuth { verifying, serial: serial.to_owned() }),
+                Some(verifying) => Some(CommandAuth {
+                    verifying,
+                    serial: serial.to_owned(),
+                    last_acted: AtomicI64::new(0),
+                }),
                 None => {
                     tracing::warn!("the command key is not a valid ed25519 public key; commands disabled");
                     None
