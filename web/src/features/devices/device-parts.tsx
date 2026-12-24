@@ -57,6 +57,7 @@ export function DeviceActions({ cert, onChange }: { cert: AgentCert; onChange: (
   const [dialog, setDialog] = useState<null | 'uninstall' | 'revoke' | 'cancel'>(null)
   const [busy, setBusy] = useState(false)
   const pending = cert.pending_command === 'uninstall'
+  const pendingKill = cert.pending_command === 'kill'
 
   const run = async (action: () => Promise<void>, ok: string) => {
     setBusy(true)
@@ -101,6 +102,11 @@ export function DeviceActions({ cert, onChange }: { cert: AgentCert; onChange: (
           ) : (
             <DropdownMenuItem variant="destructive" onSelect={() => setDialog('uninstall')}>
               <Trash2Icon aria-hidden /> Uninstall agent…
+            </DropdownMenuItem>
+          )}
+          {pendingKill && (
+            <DropdownMenuItem onSelect={() => run(() => api.cancelAgentCommand(cert.serial), `Kill cancelled for ${cert.name}`)}>
+              <XCircleIcon aria-hidden /> Cancel pending kill
             </DropdownMenuItem>
           )}
           {cert.uninstall_key && (

@@ -21,6 +21,7 @@ mod linux;
 #[cfg(unix)]
 mod process;
 mod queue;
+mod respond;
 mod ssh;
 mod sudo;
 mod tail;

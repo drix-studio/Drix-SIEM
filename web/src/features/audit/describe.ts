@@ -23,6 +23,7 @@ export const ACTIONS: Record<string, string> = {
   'agent.revoke': 'Revoke certificate',
   'agent.uninstall': 'Uninstall agent',
   'agent.cancel_command': 'Cancel command',
+  'agent.kill': 'Kill process',
 }
 
 export const actionName = (action: string) => ACTIONS[action] ?? action

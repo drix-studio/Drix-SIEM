@@ -291,6 +291,10 @@ export const api = {
   /** Clears a pending uninstall before the agent has acted on it. */
   cancelAgentCommand: (serial: string) =>
     request<void>(`/agent/certs/${encodeURIComponent(serial)}/cancel-command`, post({})),
+
+  killProcess: (serial: string, pid: number) =>
+    request<void>(`/agent/certs/${encodeURIComponent(serial)}/kill`, post({ pid })),
+
   /** Revokes an agent's certificate without asking it to uninstall. */
   revokeAgent: (serial: string) =>
     request<void>(`/agent/certs/${encodeURIComponent(serial)}/revoke`, post({})),

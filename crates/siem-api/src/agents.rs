@@ -337,6 +337,36 @@ pub async fn cancel_command(
     Ok(axum::http::StatusCode::NO_CONTENT)
 }
 
+/// The body of a kill request: which process to end on the agent's machine.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct KillRequest {
+    pid: u32,
+}
+
+/// Tells an agent to kill a process by PID over its live connection. The agent acts
+/// only on a fresh command and never twice on the same one, so a reused PID is not
+/// killed by a stale command.
+pub async fn kill(
+    State(state): State<Arc<AppState>>,
+    user: CurrentUser,
+    axum::extract::Path(serial): axum::extract::Path<String>,
+    request: Result<Json<KillRequest>, axum::extract::rejection::JsonRejection>,
+) -> Result<axum::http::StatusCode, ApiError> {
+    user.require(Permission::ManageDevices)?;
+    let Json(request) = request.map_err(|e| ApiError::BadRequest(e.body_text()))?;
+    let pid = request.pid.to_string();
+    queue_response(
+        &state,
+        &user,
+        &serial,
+        crate::commands::KILL,
+        &pid,
+        "agent.kill",
+        json!({ "serial": serial, "pid": request.pid }),
+    )
+    .await
+}
 /// Queues a response command for an agent, rewrites the files the collector relays,
 /// and records it in the audit log. Shared by kill, isolate and unisolate.
 async fn queue_response(
