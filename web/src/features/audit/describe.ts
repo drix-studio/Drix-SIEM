@@ -24,6 +24,8 @@ export const ACTIONS: Record<string, string> = {
   'agent.uninstall': 'Uninstall agent',
   'agent.cancel_command': 'Cancel command',
   'agent.kill': 'Kill process',
+  'agent.isolate': 'Isolate host',
+  'agent.unisolate': 'Restore network',
 }
 
 export const actionName = (action: string) => ACTIONS[action] ?? action

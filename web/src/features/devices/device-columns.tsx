@@ -13,6 +13,10 @@ const KINDS: Record<string, string> = {
 }
 const kindName = (device: Device) => KINDS[device.source_type] ?? device.source_type
 
+/** The label shown next to a device that has a command waiting for it. */
+const pendingLabel = (command: string | null | undefined): string | null =>
+  ({ uninstall: 'uninstalling', isolate: 'isolated', unisolate: 'restoring', kill: 'killing' })[command ?? ''] ?? null
+
 /** The device columns. `certFor` maps an agent device to its certificate (for the
  *  actions menu); it returns nothing for devices that are not managed agents. */
 export function deviceColumns(opts: {
@@ -31,7 +35,7 @@ export function deviceColumns(opts: {
       id: 'device',
       header: 'Device',
       cell: ({ row: { original: device } }) => {
-        const pending = opts.certFor(device)?.pending_command === 'uninstall'
+        const pending = pendingLabel(opts.certFor(device)?.pending_command)
         return (
           <>
             <button type="button" className="block max-w-full truncate rounded-sm text-left font-medium" title={device.host}>
@@ -40,7 +44,7 @@ export function deviceColumns(opts: {
             <span className="block truncate text-muted-foreground">
               {kindName(device)}
               <span className="@3xl:hidden"> · {device.address}</span>
-              {pending && <span className="text-warning"> · uninstalling</span>}
+              {pending && <span className="text-warning"> · {pending}</span>}
             </span>
           </>
         )

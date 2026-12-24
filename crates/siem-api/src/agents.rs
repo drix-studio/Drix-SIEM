@@ -367,6 +367,47 @@ pub async fn kill(
     )
     .await
 }
+
+/// Tells an agent to cut its machine off the network, leaving only the SIEM reachable.
+/// The agent sets a timer to lift this automatically if it is not renewed, so a
+/// mistake cannot strand the machine.
+pub async fn isolate(
+    State(state): State<Arc<AppState>>,
+    user: CurrentUser,
+    axum::extract::Path(serial): axum::extract::Path<String>,
+) -> Result<axum::http::StatusCode, ApiError> {
+    user.require(Permission::ManageDevices)?;
+    queue_response(
+        &state,
+        &user,
+        &serial,
+        crate::commands::ISOLATE,
+        "",
+        "agent.isolate",
+        json!({ "serial": serial }),
+    )
+    .await
+}
+
+/// Tells an agent to restore normal networking after an isolate.
+pub async fn unisolate(
+    State(state): State<Arc<AppState>>,
+    user: CurrentUser,
+    axum::extract::Path(serial): axum::extract::Path<String>,
+) -> Result<axum::http::StatusCode, ApiError> {
+    user.require(Permission::ManageDevices)?;
+    queue_response(
+        &state,
+        &user,
+        &serial,
+        crate::commands::UNISOLATE,
+        "",
+        "agent.unisolate",
+        json!({ "serial": serial }),
+    )
+    .await
+}
+
 /// Queues a response command for an agent, rewrites the files the collector relays,
 /// and records it in the audit log. Shared by kill, isolate and unisolate.
 async fn queue_response(

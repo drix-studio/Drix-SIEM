@@ -85,6 +85,8 @@ pub fn router(state: Arc<AppState>, web_dir: &Path) -> Router {
         .route("/agent/certs/{serial}/revoke", post(agents::revoke))
         .route("/agent/certs/{serial}/uninstall", post(agents::uninstall))
         .route("/agent/certs/{serial}/kill", post(agents::kill))
+        .route("/agent/certs/{serial}/isolate", post(agents::isolate))
+        .route("/agent/certs/{serial}/unisolate", post(agents::unisolate))
         .route("/agent/certs/{serial}/cancel-command", post(agents::cancel_command))
         .route("/admin", get(users::overview))
         .route("/admin/users", post(users::create_user))

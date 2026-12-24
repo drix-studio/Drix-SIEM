@@ -1,4 +1,13 @@
-import { CircleAlertIcon, KeyIcon, MoreVerticalIcon, ShieldOffIcon, Trash2Icon, XCircleIcon } from 'lucide-react'
+import {
+  CircleAlertIcon,
+  KeyIcon,
+  MoreVerticalIcon,
+  ShieldOffIcon,
+  Trash2Icon,
+  WifiIcon,
+  WifiOffIcon,
+  XCircleIcon,
+} from 'lucide-react'
 import { type MouseEvent, useState } from 'react'
 import { toast } from 'sonner'
 import { ConfirmDialog } from '@/components/confirm-dialog'
@@ -54,9 +63,10 @@ export function Activity({ hourly }: { hourly: number[] }) {
  * just revoke. Needs the manage_devices permission, enforced by the API too.
  */
 export function DeviceActions({ cert, onChange }: { cert: AgentCert; onChange: () => void }) {
-  const [dialog, setDialog] = useState<null | 'uninstall' | 'revoke' | 'cancel'>(null)
+  const [dialog, setDialog] = useState<null | 'uninstall' | 'revoke' | 'cancel' | 'isolate'>(null)
   const [busy, setBusy] = useState(false)
   const pending = cert.pending_command === 'uninstall'
+  const isolated = cert.pending_command === 'isolate'
   const pendingKill = cert.pending_command === 'kill'
 
   const run = async (action: () => Promise<void>, ok: string) => {
@@ -109,6 +119,22 @@ export function DeviceActions({ cert, onChange }: { cert: AgentCert; onChange: (
               <XCircleIcon aria-hidden /> Cancel pending kill
             </DropdownMenuItem>
           )}
+          {!cert.revoked && !pending && (
+            <>
+              <DropdownMenuSeparator />
+              {isolated ? (
+                <DropdownMenuItem
+                  onSelect={() => run(() => api.unisolateAgent(cert.serial), `Network restored for ${cert.name}`)}
+                >
+                  <WifiIcon aria-hidden /> Restore network
+                </DropdownMenuItem>
+              ) : (
+                <DropdownMenuItem variant="destructive" onSelect={() => setDialog('isolate')}>
+                  <WifiOffIcon aria-hidden /> Isolate from network…
+                </DropdownMenuItem>
+              )}
+            </>
+          )}
           {cert.uninstall_key && (
             <DropdownMenuItem onSelect={copyKey}>
               <KeyIcon aria-hidden /> Copy uninstall key
@@ -143,6 +169,16 @@ export function DeviceActions({ cert, onChange }: { cert: AgentCert; onChange: (
         destructive
         busy={busy}
         onConfirm={() => run(() => api.revokeAgent(cert.serial), `${cert.name} revoked`)}
+      />
+      <ConfirmDialog
+        open={dialog === 'isolate'}
+        onOpenChange={(o) => !o && setDialog(null)}
+        title={`Isolate ${cert.name} from the network?`}
+        description="The agent cuts this machine off the network, blocking all traffic except the SIEM itself (so it keeps reporting and can be told to reconnect). Use this to contain a compromised host. It lifts automatically after 30 minutes if not renewed, and you can restore it sooner from this menu."
+        confirmLabel="Isolate host"
+        destructive
+        busy={busy}
+        onConfirm={() => run(() => api.isolateAgent(cert.serial), `Isolation requested for ${cert.name}`)}
       />
       <ConfirmDialog
         open={dialog === 'cancel'}

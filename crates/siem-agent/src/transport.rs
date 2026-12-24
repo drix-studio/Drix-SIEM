@@ -209,10 +209,18 @@ impl Transport {
                         // End of stream: the collector hung up.
                         Ok(0) => bail!("closed by the collector"),
                         Ok(_) => {
-                            if self.command.as_ref().is_some_and(|c| c.is_uninstall(&line)) {
-                                crate::uninstall::perform();
-                                tracing::info!("uninstalling on the SIEM's request; stopping");
-                                std::process::exit(0);
+                            if let Some(command) = self.command.as_ref().and_then(|c| c.verify(&line)) {
+                                match command.kind.as_str() {
+                                    "uninstall" => {
+                                        crate::uninstall::perform();
+                                        tracing::info!("uninstalling on the SIEM's request; stopping");
+                                        std::process::exit(0);
+                                    }
+                                    "kill" => crate::respond::kill(&command.arg),
+                                    "isolate" => crate::respond::isolate(&self.server),
+                                    "unisolate" => crate::respond::unisolate(),
+                                    other => tracing::warn!(command = other, "ignoring an unknown command"),
+                                }
                             }
                             // Anything else from the collector is ignored.
                             continue;

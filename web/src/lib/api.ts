@@ -295,6 +295,11 @@ export const api = {
   killProcess: (serial: string, pid: number) =>
     request<void>(`/agent/certs/${encodeURIComponent(serial)}/kill`, post({ pid })),
 
+  isolateAgent: (serial: string) =>
+    request<void>(`/agent/certs/${encodeURIComponent(serial)}/isolate`, post({})),
+
+  unisolateAgent: (serial: string) =>
+    request<void>(`/agent/certs/${encodeURIComponent(serial)}/unisolate`, post({})),
   /** Revokes an agent's certificate without asking it to uninstall. */
   revokeAgent: (serial: string) =>
     request<void>(`/agent/certs/${encodeURIComponent(serial)}/revoke`, post({})),
