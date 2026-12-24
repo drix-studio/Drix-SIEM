@@ -322,6 +322,24 @@ fn program(socket: &Socket) -> &str {
     if socket.process.is_empty() { "A program" } else { &socket.process }
 }
 
+/// The full path of the executable behind a PID, from `/proc/<pid>/exe`. Empty if the
+/// PID is unknown or the link cannot be read. This ties a connection to the exact
+/// binary, next to the process-start events from the process source.
+#[cfg(target_os = "linux")]
+fn exe_for_pid(pid: &str) -> String {
+    if pid.is_empty() {
+        return String::new();
+    }
+    std::fs::read_link(format!("/proc/{pid}/exe"))
+        .map(|path| path.to_string_lossy().into_owned())
+        .unwrap_or_default()
+}
+
+#[cfg(not(target_os = "linux"))]
+fn exe_for_pid(_pid: &str) -> String {
+    String::new()
+}
+
 fn connection(socket: &Socket, remote: SocketAddr, incoming: bool) -> AgentEvent {
     let (event_type, message, source, destination) = if incoming {
         let message = format!(
@@ -339,7 +357,8 @@ fn connection(socket: &Socket, remote: SocketAddr, incoming: bool) -> AgentEvent
         .field("src_port", source.port())
         .field("dst_ip", destination.ip())
         .field("dst_port", destination.port())
-        .field("pid", &socket.pid);
+        .field("pid", &socket.pid)
+        .field("exe", exe_for_pid(&socket.pid));
     event.process = socket.process.clone();
     event.action = Action::Allowed;
     if incoming {
@@ -355,7 +374,8 @@ fn port_opened(socket: &Socket) -> AgentEvent {
         .field("user", &socket.user)
         .field("dst_port", port)
         .field("listen_address", socket.local.ip())
-        .field("pid", &socket.pid);
+        .field("pid", &socket.pid)
+        .field("exe", exe_for_pid(&socket.pid));
     event.process = socket.process.clone();
     event.severity = Severity::Low;
     event

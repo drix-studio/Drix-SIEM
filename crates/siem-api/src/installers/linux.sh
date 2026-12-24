@@ -58,7 +58,7 @@ case "$(uname -m)" in
     aarch64 | arm64) ARCH=aarch64 ;;
     *) fail "this processor ($(uname -m)) is not supported; x86_64 and aarch64 are" ;;
 esac
-for tool in base64 gunzip sha256sum useradd; do
+for tool in base64 gunzip sha256sum; do
     command -v "$tool" >/dev/null 2>&1 || fail "$tool is missing"
 done
 
@@ -73,25 +73,13 @@ else
 fi
 echo "$EXPECTED  $TMP/drix-agent" | sha256sum -c --status - || fail "the agent in this file is damaged; download the installer again"
 
-# A user that can read the journal and /var/log, and nothing else.
-if ! id drix-agent >/dev/null 2>&1; then
-    useradd --system --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin drix-agent
-fi
-GROUPS_LINE=""
-for group in systemd-journal adm; do
-    if getent group "$group" >/dev/null 2>&1; then
-        usermod -a -G "$group" drix-agent
-        GROUPS_LINE="$GROUPS_LINE $group"
-    fi
-done
-
 install -d -m 755 "$CONF"
 cat > "$CONF/ca.crt" <<'CERTIFICATE'
 {{CA}}
 CERTIFICATE
 chmod 644 "$CONF/ca.crt"
 # This device's sign-in certificate and private key. The agent presents them so the
-# collector knows it is enrolled; the key is readable only by the agent's user.
+# collector knows it is enrolled; the key is readable only by root (the agent's user).
 cat > "$CONF/agent.crt" <<'CERTIFICATE'
 {{DEVICE_CERT}}
 CERTIFICATE
@@ -99,8 +87,8 @@ cat > "$CONF/agent.key" <<'PRIVATEKEY'
 {{DEVICE_KEY}}
 PRIVATEKEY
 chmod 644 "$CONF/agent.crt"
-chmod 640 "$CONF/agent.key"
-chown root:drix-agent "$CONF/agent.key"
+chmod 600 "$CONF/agent.key"
+chown root:root "$CONF/agent.key"
 install -m 755 "$TMP/drix-agent" "$BIN"
 
 cat > "$UNIT" <<UNIT
@@ -111,36 +99,17 @@ After=network-online.target
 
 [Service]
 ExecStart=$BIN --server $SERVER --ca-file $CONF/ca.crt --cert-file $CONF/agent.crt --key-file $CONF/agent.key --command-key {{COMMAND_PUBKEY}} --serial {{SERIAL}}
-User=drix-agent
-Group=drix-agent
-SupplementaryGroups=$GROUPS_LINE
+# EDR: the agent runs as root so it can see every process, watch sensitive files and
+# carry out response actions (kill a process, isolate the host). The strict hardening
+# of the log-only agent is deliberately not applied here; this is a monitoring tool
+# with the access that detection and response need.
+User=root
 Restart=always
 RestartSec=5
-# A private, agent-writable runtime directory (/run/drix-agent, cleaned on stop). The
-# agent writes a trigger file here to ask the root uninstall unit to remove it, since
-# it is otherwise unprivileged and cannot remove itself.
+# A private, root-writable runtime directory (/run/drix-agent, cleaned on stop). The
+# agent writes a trigger file here to ask the root uninstall unit to remove it.
 RuntimeDirectory=drix-agent
 RuntimeDirectoryMode=0700
-# It only reads: no privileges, no writable files, no new processes with more rights.
-CapabilityBoundingSet=
-NoNewPrivileges=yes
-ProtectSystem=strict
-ProtectHome=yes
-PrivateTmp=yes
-PrivateDevices=yes
-ProtectKernelTunables=yes
-ProtectKernelModules=yes
-ProtectControlGroups=yes
-ProtectClock=yes
-ProtectHostname=yes
-RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
-RestrictNamespaces=yes
-RestrictRealtime=yes
-RestrictSUIDSGID=yes
-LockPersonality=yes
-MemoryDenyWriteExecute=yes
-SystemCallArchitectures=native
-SystemCallFilter=@system-service
 
 [Install]
 WantedBy=multi-user.target

@@ -15,7 +15,11 @@
 
 mod connections;
 mod event;
+#[cfg(unix)]
+mod fim;
 mod linux;
+#[cfg(unix)]
+mod process;
 mod queue;
 mod ssh;
 mod sudo;
@@ -124,6 +128,8 @@ fn start_sources(queue: &Queue) {
     {
         tokio::spawn(linux::run_journal(queue.clone()));
         tokio::spawn(linux::run_packages(queue.clone()));
+        tokio::spawn(process::run(queue.clone()));
+        tokio::spawn(fim::run(queue.clone()));
     }
     #[cfg(windows)]
     tokio::spawn(windows::run(queue.clone()));

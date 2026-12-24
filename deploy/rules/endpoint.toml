@@ -113,6 +113,107 @@ summary = "{packages} installed on {host}"
 mitre = ["T1588.002"]
 
 [[rule]]
+id = "shell-from-service"
+name = "Shell spawned by a network service"
+severity = "critical"
+description = """
+A network-facing service (a web, database or mail server) started an interactive
+shell. Services do not normally do this; it is the classic shape of a reverse shell
+after a service was exploited. Check what the service was asked to do, and isolate
+the host if you cannot explain it."""
+window = "5m"
+where = """
+event_type = 'process_started'
+AND attributes['parent'] IN ('nginx', 'apache2', 'httpd', 'php-fpm', 'node', 'python3', 'java',
+'tomcat', 'mysqld', 'mariadbd', 'postgres', 'redis-server', 'mongod', 'vsftpd', 'proftpd', 'smbd', 'postfix')
+AND process IN ('sh', 'bash', 'dash', 'zsh', 'ksh', 'ash')"""
+group_by = ["host", "process"]
+values = { parents = "arrayStringConcat(groupUniqArray(3)(attributes['parent']), ', ')", commands = "arrayStringConcat(groupUniqArray(3)(attributes['command']), ' | ')" }
+summary = "{parents} started a shell ({process}) on {host}: {commands}"
+mitre = ["T1059.004", "T1190"]
+
+[[rule]]
+id = "download-piped-to-shell"
+name = "Downloaded script run straight away"
+severity = "high"
+description = """
+A download tool (curl, wget) ran with its output going into a shell, or a shell ran a
+one-liner that downloads and runs code. This is how droppers install the next stage
+without leaving a file behind. Find out what was fetched and from where."""
+window = "5m"
+where = """
+event_type = 'process_started' AND (
+  (process IN ('sh', 'bash', 'dash', 'zsh') AND match(attributes['command'], '(?i)(curl|wget|fetch).*[|].*(sh|bash)'))
+  OR match(attributes['command'], '(?i)(curl|wget)[[:space:]].*([|]|&&)[[:space:]]*(sh|bash|python)')
+)"""
+group_by = ["host"]
+values = { commands = "arrayStringConcat(groupUniqArray(3)(attributes['command']), ' | ')" }
+summary = "Download piped into a shell on {host}: {commands}"
+mitre = ["T1059", "T1105"]
+
+[[rule]]
+id = "offensive-tool-run"
+name = "Attack tool was run"
+severity = "high"
+description = """
+A known reconnaissance, exploitation or credential-theft tool was executed. Fine on a
+pentest machine; on a server it means someone is operating from it. Confirm who ran
+it and why."""
+window = "10m"
+where = """
+event_type = 'process_started' AND process IN ('nmap', 'masscan', 'zmap', 'hydra', 'medusa', 'john',
+'hashcat', 'sqlmap', 'nikto', 'msfconsole', 'msfvenom', 'aircrack-ng', 'ncat', 'nc', 'socat', 'responder',
+'crackmapexec', 'netexec', 'chisel', 'proxychains4', 'mimikatz', 'impacket', 'evil-winrm')"""
+group_by = ["host", "process"]
+values = { users = "arrayStringConcat(groupUniqArray(3)(user), ', ')", commands = "arrayStringConcat(groupUniqArray(3)(attributes['command']), ' | ')" }
+summary = "{process} run by {users} on {host}: {commands}"
+mitre = ["T1587", "T1046", "T1003"]
+
+[[rule]]
+id = "suspicious-interpreter-encoding"
+name = "Interpreter ran an encoded command"
+severity = "high"
+description = """
+A shell or interpreter ran a base64-decode piped into execution, an inline one-liner,
+or an in-memory Python/Perl command — common ways to hide what is really being run.
+Read the command and confirm it is expected."""
+window = "5m"
+where = """
+event_type = 'process_started' AND (
+  match(attributes['command'], '(?i)base64[[:space:]]+-')
+  OR match(attributes['command'], '(?i)(python3?|perl|ruby)[[:space:]]+-c[[:space:]]')
+  OR match(attributes['command'], '(?i)(bash|sh)[[:space:]]+-c[[:space:]].*(eval|exec)')
+)"""
+group_by = ["host"]
+values = { commands = "arrayStringConcat(groupUniqArray(3)(attributes['command']), ' | ')" }
+summary = "Encoded or inline command on {host}: {commands}"
+mitre = ["T1027", "T1059"]
+
+[[rule]]
+id = "sensitive-file-changed"
+name = "A sensitive system file changed"
+severity = "high"
+description = """
+A file that controls accounts, administrator rights or remote access was changed,
+created or deleted: the password or sudo files, an SSH authorized_keys, the loader
+preload hook, or a cron or service definition. Legitimate admin work does this too;
+match it against who was logged in and what ran at the time."""
+window = "5m"
+where = """
+event_type = 'file_changed' AND (
+  attributes['path'] IN ('/etc/shadow', '/etc/gshadow', '/etc/passwd', '/etc/sudoers', '/etc/ld.so.preload')
+  OR attributes['path'] LIKE '/etc/sudoers.d/%'
+  OR attributes['path'] LIKE '%/.ssh/authorized_keys'
+  OR attributes['path'] LIKE '/etc/cron.d/%'
+  OR attributes['path'] LIKE '/var/spool/cron/%'
+  OR attributes['path'] LIKE '/etc/systemd/system/%'
+)"""
+group_by = ["host"]
+values = { paths = "arrayStringConcat(groupUniqArray(5)(attributes['path']), ', ')" }
+summary = "Sensitive files changed on {host}: {paths}"
+mitre = ["T1098.004", "T1053", "T1543", "T1546"]
+
+[[rule]]
 id = "new-open-port"
 name = "New port open to the network"
 severity = "low"
