@@ -52,6 +52,9 @@ fn answer(sql: &str) -> String {
             "entity": { "src_ip": "1.2.3.4" }, "first_seen_ms": 1_797_000_000_000_i64,
             "last_seen_ms": 1_797_000_060_000_i64, "hits": 12, "event_ids": [], "mitre": ["T1110"]
         })]
+    } else if sql.contains("agent_command") {
+        // Uninstall acknowledgements: none pending by default.
+        Vec::<Value>::new()
     } else if sql.contains("host_hourly") {
         vec![json!({
             "host": "gw", "source_type": "unifi", "address": "192.168.1.1", "transport": "udp",
@@ -624,7 +627,9 @@ async fn installers_contain_the_agent_the_ca_and_a_certified_address() {
     // revokes the certificate too.
     let mac_serial = certs.iter().find(|c| c.name == "mac-1").unwrap().serial.clone();
     assert_eq!(
-        api.post(&format!("/api/agent/certs/{mac_serial}/uninstall"), &cookie, json!({})).await.status(),
+        api.post(&format!("/api/agent/certs/{mac_serial}/uninstall"), &cookie, json!({ "reason": "decommissioned" }))
+            .await
+            .status(),
         StatusCode::NO_CONTENT
     );
     let command_file = std::fs::read_to_string(dir.path().join(format!("agents/commands/{mac_serial}"))).unwrap();
@@ -652,6 +657,15 @@ async fn installers_contain_the_agent_the_ca_and_a_certified_address() {
     let mac = api.store.agent_certs().await.unwrap().into_iter().find(|c| c.name == "mac-1").unwrap();
     assert_eq!(mac.pending_command.as_deref(), Some("uninstall"));
     assert!(mac.uninstall_key.is_some());
+    // The reason and requester are recorded, ready to show once the agent confirms.
+    assert_eq!(mac.uninstall_reason.as_deref(), Some("decommissioned"));
+    assert_eq!(mac.uninstall_requested_by.as_deref(), Some("ana"));
+    assert!(mac.uninstall_requested_at.is_some() && mac.uninstall_confirmed_at.is_none());
+    // The certificate list reports it as uninstalling (asked, not yet confirmed).
+    let listed = body(api.get("/api/agent/certs", &cookie).await).await;
+    let mac_row = listed.as_array().unwrap().iter().find(|c| c["name"] == "mac-1").unwrap();
+    assert_eq!(mac_row["status"], "uninstalling");
+    assert_eq!(mac_row["uninstall_reason"], "decommissioned");
 
     // Cancelling removes the command file again.
     assert_eq!(

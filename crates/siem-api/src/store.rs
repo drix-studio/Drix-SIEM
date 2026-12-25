@@ -84,7 +84,14 @@ const SCHEMA: &str = "
         revoked_by TEXT,
         -- The device's uninstall key, shown to operators so they can run the local
         -- `--uninstall` on the machine itself. Older rows (before this column) are NULL.
-        uninstall_key TEXT
+        uninstall_key TEXT,
+        -- The uninstall lifecycle, so the dashboard can show why an agent was removed,
+        -- by whom, and that the agent confirmed it. All NULL until an uninstall is asked
+        -- for. uninstall_confirmed_at is filled in when the agent reports back.
+        uninstall_reason       TEXT,
+        uninstall_requested_at INTEGER,
+        uninstall_requested_by TEXT,
+        uninstall_confirmed_at INTEGER
     ) STRICT;
     CREATE INDEX IF NOT EXISTS agent_certs_by_name ON agent_certs (name);
 
@@ -175,6 +182,12 @@ pub struct AgentCert {
     pub uninstall_key: Option<String>,
     /// The kind of command waiting for this agent, if any ("uninstall").
     pub pending_command: Option<String>,
+    /// The uninstall lifecycle: the reason an operator gave, who asked and when, and
+    /// when the agent confirmed it. All None until an uninstall is requested.
+    pub uninstall_reason: Option<String>,
+    pub uninstall_requested_at: Option<DateTime<Utc>>,
+    pub uninstall_requested_by: Option<String>,
+    pub uninstall_confirmed_at: Option<DateTime<Utc>>,
 }
 
 /// What a one-time installer token downloads.
@@ -270,15 +283,24 @@ impl Store {
         Ok(())
     }
 
-    /// Adds the `uninstall_key` column to databases made before remote uninstall.
+    /// Adds the `uninstall_key` column to databases made before remote uninstall, and
+    /// the uninstall-lifecycle columns to databases made before agents reported back.
     fn migrate_agent_certs(db: &Connection) -> rusqlite::Result<()> {
-        let has_column = db
-            .prepare("SELECT 1 FROM pragma_table_info('agent_certs') WHERE name = 'uninstall_key'")?
-            .query_row([], |_| Ok(()))
-            .optional()?
-            .is_some();
-        if !has_column {
-            db.execute("ALTER TABLE agent_certs ADD COLUMN uninstall_key TEXT", [])?;
+        for (name, kind) in [
+            ("uninstall_key", "TEXT"),
+            ("uninstall_reason", "TEXT"),
+            ("uninstall_requested_at", "INTEGER"),
+            ("uninstall_requested_by", "TEXT"),
+            ("uninstall_confirmed_at", "INTEGER"),
+        ] {
+            let has_column = db
+                .prepare("SELECT 1 FROM pragma_table_info('agent_certs') WHERE name = ?1")?
+                .query_row([name], |_| Ok(()))
+                .optional()?
+                .is_some();
+            if !has_column {
+                db.execute(&format!("ALTER TABLE agent_certs ADD COLUMN {name} {kind}"), [])?;
+            }
         }
         Ok(())
     }
@@ -749,24 +771,73 @@ impl Store {
         self.run(|db| {
             db.prepare(
                 "SELECT c.serial, c.name, c.issued_at, c.issued_by, c.revoked_at, c.revoked_by,
-                        c.uninstall_key, q.kind
+                        c.uninstall_key, q.kind,
+                        c.uninstall_reason, c.uninstall_requested_at, c.uninstall_requested_by,
+                        c.uninstall_confirmed_at
                  FROM agent_certs c
                  LEFT JOIN agent_commands q ON q.serial = c.serial
                  ORDER BY c.issued_at DESC",
             )?
             .query_map([], |row| {
+                let seconds = |i: usize| -> rusqlite::Result<Option<DateTime<Utc>>> {
+                    Ok(row.get::<_, Option<i64>>(i)?.and_then(|t| DateTime::from_timestamp(t, 0)))
+                };
                 Ok(AgentCert {
                     serial: row.get(0)?,
                     name: row.get(1)?,
                     issued_at: DateTime::from_timestamp(row.get(2)?, 0).unwrap_or_default(),
                     issued_by: row.get(3)?,
-                    revoked_at: row.get::<_, Option<i64>>(4)?.and_then(|t| DateTime::from_timestamp(t, 0)),
+                    revoked_at: seconds(4)?,
                     revoked_by: row.get(5)?,
                     uninstall_key: row.get(6)?,
                     pending_command: row.get(7)?,
+                    uninstall_reason: row.get(8)?,
+                    uninstall_requested_at: seconds(9)?,
+                    uninstall_requested_by: row.get(10)?,
+                    uninstall_confirmed_at: seconds(11)?,
                 })
             })?
             .collect()
+        })
+        .await
+    }
+
+    /// Records that an operator asked this agent to uninstall, with the reason they
+    /// gave, so the dashboard can show why and by whom. Clears any earlier confirmation
+    /// (a re-request starts the lifecycle again). Returns false if the serial is unknown.
+    pub async fn record_uninstall_request(
+        &self,
+        serial: &str,
+        by: &str,
+        reason: &str,
+    ) -> anyhow::Result<bool> {
+        let (serial, by, reason) = (serial.to_owned(), by.to_owned(), reason.to_owned());
+        self.run(move |db| {
+            let changed = db.execute(
+                "UPDATE agent_certs
+                 SET uninstall_reason = ?2, uninstall_requested_by = ?3,
+                     uninstall_requested_at = ?4, uninstall_confirmed_at = NULL
+                 WHERE serial = ?1",
+                params![serial, reason, by, Utc::now().timestamp()],
+            )?;
+            Ok(changed == 1)
+        })
+        .await
+    }
+
+    /// Marks an agent's uninstall as confirmed by the agent, at the time it reported.
+    /// Only takes effect once, and only if an uninstall was actually requested, so a
+    /// stale report cannot mark a device uninstalled. Returns true if it set the time.
+    pub async fn confirm_uninstall(&self, serial: &str, at: DateTime<Utc>) -> anyhow::Result<bool> {
+        let serial = serial.to_owned();
+        self.run(move |db| {
+            let changed = db.execute(
+                "UPDATE agent_certs SET uninstall_confirmed_at = ?2
+                 WHERE serial = ?1 AND uninstall_requested_at IS NOT NULL
+                   AND uninstall_confirmed_at IS NULL",
+                params![serial, at.timestamp()],
+            )?;
+            Ok(changed == 1)
         })
         .await
     }

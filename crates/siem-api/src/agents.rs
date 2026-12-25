@@ -266,8 +266,49 @@ pub async fn certs(
     user: CurrentUser,
 ) -> Result<Json<Vec<CertRow>>, ApiError> {
     user.require(crate::perm::Permission::ManageDevices)?;
+    reconcile_uninstalls(&state).await?;
     let rows = state.store.agent_certs().await?.into_iter().map(CertRow::from).collect();
     Ok(Json(rows))
+}
+
+/// Records agents that have reported their uninstall is done, so the dashboard shows
+/// "uninstalled" instead of a request that hangs, and clears the now-finished pending
+/// command. Safe to call on every read of the certificate list: the confirmation is
+/// written once per agent, and the command files are rewritten only when one lands.
+async fn reconcile_uninstalls(state: &Arc<AppState>) -> Result<(), ApiError> {
+    #[derive(Debug, Deserialize)]
+    struct Ack {
+        serial: String,
+        confirmed_ms: i64,
+    }
+    // The agent sends an `agent_command` event when it finishes a command; for an
+    // uninstall that is its last word before it removes itself. Matched to the device
+    // by the certificate serial it carries.
+    let sql = "SELECT attributes['serial'] AS serial,
+                      toUnixTimestamp64Milli(max(timestamp)) AS confirmed_ms
+               FROM siem.events
+               WHERE event_type = 'agent_command'
+                 AND attributes['command'] = 'uninstall'
+                 AND outcome = 'success'
+                 AND attributes['serial'] != ''
+                 AND timestamp > now() - INTERVAL 90 DAY
+               GROUP BY serial";
+    let acks: Vec<Ack> = state.clickhouse.select(sql, &[]).await?;
+    let mut landed = false;
+    for ack in acks {
+        let at = chrono::DateTime::from_timestamp_millis(ack.confirmed_ms).unwrap_or_else(chrono::Utc::now);
+        if state.store.confirm_uninstall(&ack.serial, at).await? {
+            // First time we have seen this one: the command is done, so drop it.
+            state.store.clear_agent_command(&ack.serial).await?;
+            landed = true;
+        }
+    }
+    if landed && let Some(config) = state.agents.as_ref() {
+        let key = crate::commands::signing_key(&state.store).await?;
+        let dir = crate::commands::command_dir(&config.revocation_file);
+        crate::commands::write_command_files(&state.store, &dir, &key).await?;
+    }
+    Ok(())
 }
 
 /// Revokes a certificate and rewrites the file the collector reads.
@@ -289,19 +330,39 @@ pub async fn revoke(
     Ok(axum::http::StatusCode::NO_CONTENT)
 }
 
+/// The body of an uninstall request: an optional reason the operator records, shown on
+/// the device afterwards so it is clear why the agent was removed.
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct UninstallRequest {
+    reason: String,
+}
+
+/// The longest uninstall reason we store; plenty for a line of context.
+const MAX_REASON: usize = 500;
+
 /// Tells an agent to uninstall itself from its machine. Queues a signed command the
-/// collector relays over the agent's connection, and revokes the certificate so an
-/// offline machine cannot send logs if it comes back before it is removed.
+/// collector relays over the agent's connection, records the reason and who asked, and
+/// revokes the certificate so an offline machine cannot send logs if it comes back
+/// before it is removed. The agent reports back when it is done (see [`certs`]).
 pub async fn uninstall(
     State(state): State<Arc<AppState>>,
     user: CurrentUser,
     axum::extract::Path(serial): axum::extract::Path<String>,
+    request: Result<Json<UninstallRequest>, axum::extract::rejection::JsonRejection>,
 ) -> Result<axum::http::StatusCode, ApiError> {
     user.require(crate::perm::Permission::ManageDevices)?;
     let config = state.agents.as_ref().ok_or(ApiError::NotFound)?;
+    // A missing or empty body simply means no reason was given.
+    let reason = request.map(|Json(r)| r.reason).unwrap_or_default();
+    let reason = reason.trim();
+    if reason.len() > MAX_REASON {
+        return Err(ApiError::BadRequest(format!("a reason is at most {MAX_REASON} characters")));
+    }
     if !state.store.queue_agent_command(&serial, crate::commands::UNINSTALL, "", &user.username).await? {
         return Err(ApiError::NotFound);
     }
+    state.store.record_uninstall_request(&serial, &user.username, reason).await?;
     // Revoke as well; it may already be revoked, which is fine.
     state.store.revoke_agent_cert(&serial, &user.username).await?;
     write_revocation_file(&state.store, &config.revocation_file).await?;
@@ -310,7 +371,13 @@ pub async fn uninstall(
     crate::commands::write_command_files(&state.store, &dir, &key).await?;
     state
         .store
-        .audit(&user.username, &user.ip.to_string(), "agent.uninstall", "success", json!({ "serial": serial }))
+        .audit(
+            &user.username,
+            &user.ip.to_string(),
+            "agent.uninstall",
+            "success",
+            json!({ "serial": serial, "reason": reason }),
+        )
         .await?;
     Ok(axum::http::StatusCode::NO_CONTENT)
 }
@@ -533,10 +600,37 @@ pub struct CertRow {
     uninstall_key: Option<String>,
     /// The command waiting for this agent ("uninstall"), if any.
     pending_command: Option<String>,
+    /// The agent's lifecycle state: `active`, `uninstalling` (asked, not yet confirmed),
+    /// `uninstalled` (the agent reported back) or `revoked`.
+    status: &'static str,
+    /// Why it was uninstalled, who asked, when, and when the agent confirmed. All None
+    /// until an uninstall is requested.
+    uninstall_reason: Option<String>,
+    uninstall_requested_by: Option<String>,
+    #[serde(serialize_with = "rfc3339_opt")]
+    uninstall_requested_at: Option<chrono::DateTime<chrono::Utc>>,
+    #[serde(serialize_with = "rfc3339_opt")]
+    uninstall_confirmed_at: Option<chrono::DateTime<chrono::Utc>>,
+}
+
+/// The agent's lifecycle state. A requested-but-unconfirmed uninstall shows as
+/// `uninstalling` even though the certificate is already revoked, because that is the
+/// more useful thing to see; a plain revoke (no uninstall) shows as `revoked`.
+fn agent_status(c: &crate::store::AgentCert) -> &'static str {
+    if c.uninstall_confirmed_at.is_some() {
+        "uninstalled"
+    } else if c.pending_command.as_deref() == Some("uninstall") {
+        "uninstalling"
+    } else if c.revoked_at.is_some() {
+        "revoked"
+    } else {
+        "active"
+    }
 }
 
 impl From<crate::store::AgentCert> for CertRow {
     fn from(c: crate::store::AgentCert) -> Self {
+        let status = agent_status(&c);
         CertRow {
             serial: c.serial,
             name: c.name,
@@ -547,6 +641,11 @@ impl From<crate::store::AgentCert> for CertRow {
             revoked_by: c.revoked_by,
             uninstall_key: c.uninstall_key,
             pending_command: c.pending_command,
+            status,
+            uninstall_reason: c.uninstall_reason,
+            uninstall_requested_by: c.uninstall_requested_by,
+            uninstall_requested_at: c.uninstall_requested_at,
+            uninstall_confirmed_at: c.uninstall_confirmed_at,
         }
     }
 }
