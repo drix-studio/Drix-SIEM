@@ -25,10 +25,14 @@ const MAX_PAUSE: Duration = Duration::from_secs(60);
 
 /// A verified command from the SIEM.
 struct Command {
-    /// "uninstall", "kill", "isolate" or "unisolate".
+    /// "uninstall", "kill", "isolate", "unisolate" or "update".
     kind: String,
-    /// The command's parameter (the PID for "kill"), empty for the rest.
+    /// The command's parameter: the PID for "kill", the new binary's sha256 for
+    /// "update", empty for the rest.
     arg: String,
+    /// For "update", the new binary as base64 of its raw bytes. Not part of the signed
+    /// message; it is checked against the signed sha256 in `arg` before use.
+    binary: Option<String>,
 }
 
 /// Lets the agent verify commands the SIEM sends down the collector connection.
@@ -79,7 +83,8 @@ impl CommandAuth {
         }
         self.last_acted.store(issued_at, Ordering::Relaxed);
         tracing::info!(command, "verified a command from the SIEM");
-        Some(Command { kind: command.to_owned(), arg: arg.to_owned() })
+        let binary = value.get("binary").and_then(|v| v.as_str()).map(str::to_owned);
+        Some(Command { kind: command.to_owned(), arg: arg.to_owned(), binary })
     }
 }
 
@@ -245,6 +250,7 @@ impl Transport {
             "kill" => "kill",
             "isolate" => "isolate",
             "unisolate" => "unisolate",
+            "update" => "update",
             other => {
                 tracing::warn!(command = other, "ignoring an unknown command");
                 return Ok(());
@@ -260,6 +266,25 @@ impl Transport {
                 tracing::warn!(%error, "could not confirm the uninstall to the SIEM");
             }
             std::process::exit(0);
+        }
+        if kind == "update" {
+            match self.apply_update(command) {
+                Ok(()) => {
+                    tracing::info!("updated on the SIEM's request; restarting");
+                    // Confirm before we restart; systemd starts the new binary.
+                    let ack = AgentEvent::command_ack(serial, "update", Outcome::Success, "");
+                    if let Err(error) = self.send_event(writer, &ack).await {
+                        tracing::warn!(%error, "could not confirm the update to the SIEM");
+                    }
+                    std::process::exit(0);
+                }
+                Err(reason) => {
+                    // Stay on the current binary and report why, so the operator knows.
+                    tracing::error!(reason, "could not apply the update; keeping the current binary");
+                    let ack = AgentEvent::command_ack(serial, "update", Outcome::Failure, &reason);
+                    return self.send_event(writer, &ack).await;
+                }
+            }
         }
         let result = match kind {
             "kill" => crate::respond::kill(&command.arg),
@@ -292,5 +317,26 @@ impl Transport {
         .await
         .context("timed out")??;
         Ok(())
+    }
+
+    /// Decodes the new binary from an `update` command, checks it against the sha256 the
+    /// signature covers (`arg`), and replaces the running binary. The hash check is what
+    /// makes the delivery safe: the signature authenticates the hash, and the bytes must
+    /// match it, so a corrupted or swapped binary is refused.
+    fn apply_update(&self, command: &Command) -> Result<(), String> {
+        use base64::Engine;
+        use sha2::{Digest, Sha256};
+
+        let Some(encoded) = command.binary.as_deref() else {
+            return Err("the update carried no binary".to_owned());
+        };
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(encoded)
+            .map_err(|e| format!("the update binary was not valid base64: {e}"))?;
+        let hash: String = Sha256::digest(&bytes).iter().map(|b| format!("{b:02x}")).collect();
+        if hash != command.arg {
+            return Err("the update binary did not match its signed hash".to_owned());
+        }
+        crate::update::apply(&bytes)
     }
 }

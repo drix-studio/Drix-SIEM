@@ -46,6 +46,12 @@ export function deviceColumns(opts: {
               {kindName(device)}
               <span className="@3xl:hidden"> · {device.address}</span>
               {pending && <span className="text-warning"> · {pending}</span>}
+              {device.update_available && (
+                <span className="text-info" title={device.agent_version ? `Running build ${device.agent_version}` : undefined}>
+                  {' '}
+                  · update available
+                </span>
+              )}
             </span>
           </>
         )
@@ -79,7 +85,9 @@ export function deviceColumns(opts: {
       meta: { className: 'w-12' },
       cell: ({ row: { original: device } }) => {
         const cert = opts.certFor(device)
-        return cert ? <DeviceActions cert={cert} onChange={opts.onChange} /> : null
+        return cert ? (
+          <DeviceActions cert={cert} updateAvailable={device.update_available} onChange={opts.onChange} />
+        ) : null
       },
     })
   }

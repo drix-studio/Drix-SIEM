@@ -179,6 +179,10 @@ export interface Device {
   events_24h: number
   /** Events in each of the last 24 hours, oldest first. */
   hourly: number[]
+  /** For an agent, the short id of the build it reports running. Null otherwise. */
+  agent_version: string | null
+  /** True when the agent's build is behind the one the SIEM would install now. */
+  update_available: boolean
 }
 
 /** An issued agent certificate, as the Devices page manages it. */
@@ -298,6 +302,9 @@ export const api = {
    *  reason is recorded and shown on the device afterwards. */
   uninstallAgent: (serial: string, reason: string) =>
     request<void>(`/agent/certs/${encodeURIComponent(serial)}/uninstall`, post({ reason })),
+  /** Tells the agent to replace its own binary with the latest build and restart. */
+  updateAgent: (serial: string) =>
+    request<void>(`/agent/certs/${encodeURIComponent(serial)}/update`, post({})),
   /** Clears a pending uninstall before the agent has acted on it. */
   cancelAgentCommand: (serial: string) =>
     request<void>(`/agent/certs/${encodeURIComponent(serial)}/cancel-command`, post({})),

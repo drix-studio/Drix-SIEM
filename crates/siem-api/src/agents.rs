@@ -266,47 +266,65 @@ pub async fn certs(
     user: CurrentUser,
 ) -> Result<Json<Vec<CertRow>>, ApiError> {
     user.require(crate::perm::Permission::ManageDevices)?;
-    reconcile_uninstalls(&state).await?;
+    reconcile_agent_commands(&state).await?;
     let rows = state.store.agent_certs().await?.into_iter().map(CertRow::from).collect();
     Ok(Json(rows))
 }
 
-/// Records agents that have reported their uninstall is done, so the dashboard shows
-/// "uninstalled" instead of a request that hangs, and clears the now-finished pending
-/// command. Safe to call on every read of the certificate list: the confirmation is
-/// written once per agent, and the command files are rewritten only when one lands.
-async fn reconcile_uninstalls(state: &Arc<AppState>) -> Result<(), ApiError> {
+/// Clears the commands agents have reported finishing, so the dashboard shows the
+/// result instead of a request that hangs: an uninstall is marked confirmed, and an
+/// update's command (which carries the whole new binary) is dropped so it stops being
+/// relayed. Safe to call on every read of the certificate list — it acts only on a
+/// still-pending command the agent has acknowledged, and rewrites the relayed files
+/// only when one lands.
+async fn reconcile_agent_commands(state: &Arc<AppState>) -> Result<(), ApiError> {
     #[derive(Debug, Deserialize)]
     struct Ack {
         serial: String,
-        confirmed_ms: i64,
+        command: String,
+        at_ms: i64,
     }
-    // The agent sends an `agent_command` event when it finishes a command; for an
-    // uninstall that is its last word before it removes itself. Matched to the device
-    // by the certificate serial it carries.
+    // The agent sends an `agent_command` event when it finishes a command, tagged with
+    // its certificate serial and the command name.
     let sql = "SELECT attributes['serial'] AS serial,
-                      toUnixTimestamp64Milli(max(timestamp)) AS confirmed_ms
+                      attributes['command'] AS command,
+                      toUnixTimestamp64Milli(max(timestamp)) AS at_ms
                FROM siem.events
                WHERE event_type = 'agent_command'
-                 AND attributes['command'] = 'uninstall'
                  AND outcome = 'success'
                  AND attributes['serial'] != ''
+                 AND attributes['command'] IN ('uninstall', 'update')
                  AND timestamp > now() - INTERVAL 90 DAY
-               GROUP BY serial";
+               GROUP BY serial, command";
     let acks: Vec<Ack> = state.clickhouse.select(sql, &[]).await?;
-    let mut landed = false;
+    // Latest success, in seconds, per (serial, command).
+    let mut ack_at: std::collections::HashMap<(String, String), i64> = std::collections::HashMap::new();
     for ack in acks {
-        let at = chrono::DateTime::from_timestamp_millis(ack.confirmed_ms).unwrap_or_else(chrono::Utc::now);
-        if state.store.confirm_uninstall(&ack.serial, at).await? {
-            // First time we have seen this one: the command is done, so drop it.
-            state.store.clear_agent_command(&ack.serial).await?;
-            landed = true;
+        ack_at.insert((ack.serial, ack.command), ack.at_ms / 1000);
+    }
+    let pending = state.store.agent_commands().await?;
+    let mut landed = false;
+    for (serial, kind, _arg, issued_at) in &pending {
+        if kind != crate::commands::UNINSTALL && kind != crate::commands::UPDATE {
+            continue;
         }
+        // Only act when the agent acknowledged this command (or a newer one of the same
+        // kind), never a stale ack from an earlier round that a re-issue has replaced.
+        let Some(&at) = ack_at.get(&(serial.clone(), kind.clone())) else { continue };
+        if at < *issued_at {
+            continue;
+        }
+        if kind == crate::commands::UNINSTALL {
+            let when = chrono::DateTime::from_timestamp(at, 0).unwrap_or_else(chrono::Utc::now);
+            state.store.confirm_uninstall(serial, when).await?;
+        }
+        state.store.clear_agent_command(serial).await?;
+        landed = true;
     }
     if landed && let Some(config) = state.agents.as_ref() {
         let key = crate::commands::signing_key(&state.store).await?;
         let dir = crate::commands::command_dir(&config.revocation_file);
-        crate::commands::write_command_files(&state.store, &dir, &key).await?;
+        crate::commands::write_command_files(&state.store, &dir, &key, Some(&config.dir)).await?;
     }
     Ok(())
 }
@@ -368,7 +386,7 @@ pub async fn uninstall(
     write_revocation_file(&state.store, &config.revocation_file).await?;
     let key = crate::commands::signing_key(&state.store).await?;
     let dir = crate::commands::command_dir(&config.revocation_file);
-    crate::commands::write_command_files(&state.store, &dir, &key).await?;
+    crate::commands::write_command_files(&state.store, &dir, &key, Some(&config.dir)).await?;
     state
         .store
         .audit(
@@ -396,7 +414,7 @@ pub async fn cancel_command(
     }
     let key = crate::commands::signing_key(&state.store).await?;
     let dir = crate::commands::command_dir(&config.revocation_file);
-    crate::commands::write_command_files(&state.store, &dir, &key).await?;
+    crate::commands::write_command_files(&state.store, &dir, &key, Some(&config.dir)).await?;
     state
         .store
         .audit(&user.username, &user.ip.to_string(), "agent.cancel_command", "success", json!({ "serial": serial }))
@@ -475,6 +493,73 @@ pub async fn unisolate(
     .await
 }
 
+/// Tells an agent to replace its own binary with the latest build. The new binary is
+/// embedded in the signed command (its sha256 is what the signature covers) and the
+/// agent checks the bytes against that hash before swapping and restarting. Refused
+/// when the agent has not reported its platform yet, when no binary is available for
+/// that platform, or when the agent is already on the latest build.
+pub async fn update(
+    State(state): State<Arc<AppState>>,
+    user: CurrentUser,
+    axum::extract::Path(serial): axum::extract::Path<String>,
+) -> Result<axum::http::StatusCode, ApiError> {
+    user.require(Permission::ManageDevices)?;
+    let config = state.agents.as_ref().ok_or(ApiError::NotFound)?;
+    let name = state.store.agent_cert_name(&serial).await?.ok_or(ApiError::NotFound)?;
+    let Some((platform, running)) = reported_build(&state, &name).await? else {
+        return Err(ApiError::BadRequest(
+            "the agent has not reported its platform yet; try again after it checks in".to_owned(),
+        ));
+    };
+    let hashes = crate::agents::current_binary_hashes(&state).await.ok_or(ApiError::NotFound)?;
+    let Some(target) = hashes.get(platform.as_str()) else {
+        return Err(ApiError::BadRequest(format!("no agent binary is available for {platform}")));
+    };
+    if target == &running {
+        return Err(ApiError::BadRequest("the agent is already on the latest build".to_owned()));
+    }
+    if !state.store.queue_agent_command(&serial, crate::commands::UPDATE, target, &user.username).await? {
+        return Err(ApiError::NotFound);
+    }
+    let key = crate::commands::signing_key(&state.store).await?;
+    let dir = crate::commands::command_dir(&config.revocation_file);
+    crate::commands::write_command_files(&state.store, &dir, &key, Some(&config.dir)).await?;
+    state
+        .store
+        .audit(
+            &user.username,
+            &user.ip.to_string(),
+            "agent.update",
+            "success",
+            json!({ "serial": serial, "from": running, "to": target }),
+        )
+        .await?;
+    Ok(axum::http::StatusCode::NO_CONTENT)
+}
+
+/// The platform and running build (binary hash) an agent last reported, by device name.
+/// None when it has not reported a version recently.
+async fn reported_build(state: &Arc<AppState>, host: &str) -> Result<Option<(String, String)>, ApiError> {
+    #[derive(Debug, Deserialize)]
+    struct Reported {
+        platform: String,
+        version: String,
+    }
+    let sql = "SELECT argMax(attributes['agent_platform'], ingested_at) AS platform,
+            argMax(attributes['agent_version'], ingested_at) AS version
+        FROM siem.events
+        WHERE host = {host:String}
+            AND event_type IN ('agent_started', 'agent_alive')
+            AND attributes['agent_version'] != ''
+            AND ingested_at > now() - INTERVAL 7 DAY";
+    let rows: Vec<Reported> = state.clickhouse.select(sql, &[("host", host.to_owned())]).await?;
+    Ok(rows
+        .into_iter()
+        .next()
+        .filter(|r| !r.platform.is_empty() && !r.version.is_empty())
+        .map(|r| (r.platform, r.version)))
+}
+
 /// Queues a response command for an agent, rewrites the files the collector relays,
 /// and records it in the audit log. Shared by kill, isolate and unisolate.
 async fn queue_response(
@@ -492,7 +577,7 @@ async fn queue_response(
     }
     let key = crate::commands::signing_key(&state.store).await?;
     let dir = crate::commands::command_dir(&config.revocation_file);
-    crate::commands::write_command_files(&state.store, &dir, &key).await?;
+    crate::commands::write_command_files(&state.store, &dir, &key, Some(&config.dir)).await?;
     state.store.audit(&user.username, &user.ip.to_string(), action, "success", detail).await?;
     Ok(axum::http::StatusCode::NO_CONTENT)
 }
@@ -707,6 +792,30 @@ fn servers(cert_file: &Path) -> Result<Vec<String>, ApiError> {
         }
     }
     Ok(names)
+}
+
+/// The sha256 of each agent binary the SIEM currently has, keyed by the platform name
+/// an agent reports ("linux-x86_64", "linux-aarch64", "macos", "windows-x86_64"). This
+/// is the version an install or update would deliver, so the Devices page can tell
+/// which agents are behind. Built once and cached with the packed installers. None when
+/// agents are turned off.
+pub async fn current_binary_hashes(
+    state: &crate::app::AppState,
+) -> Option<std::collections::HashMap<&'static str, String>> {
+    let config = state.agents.as_ref()?;
+    let packed = state.packed.0.get_or_try_init(|| pack(config.dir.clone())).await.ok()?;
+    let mut out = std::collections::HashMap::new();
+    for (name, payload) in packed {
+        let key = match *name {
+            "X86_64" => "linux-x86_64",
+            "AARCH64" => "linux-aarch64",
+            "MACOS" => "macos",
+            "WINDOWS" => "windows-x86_64",
+            _ => continue,
+        };
+        out.insert(key, payload.sha256.clone());
+    }
+    Some(out)
 }
 
 /// Compresses and encodes the agents, off the async threads.

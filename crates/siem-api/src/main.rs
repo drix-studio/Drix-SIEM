@@ -170,7 +170,7 @@ async fn run(config: Config, store: Store) -> anyhow::Result<()> {
         // Rebuild the files the collector relays to agents from the waiting commands.
         let key = siem_api::commands::signing_key(&store).await.context("loading the command key")?;
         let dir = siem_api::commands::command_dir(&agents.revocation_file);
-        siem_api::commands::write_command_files(&store, &dir, &key)
+        siem_api::commands::write_command_files(&store, &dir, &key, Some(&agents.dir))
             .await
             .context("writing the agent command files")?;
     }

@@ -55,6 +55,9 @@ fn answer(sql: &str) -> String {
     } else if sql.contains("agent_command") {
         // Uninstall acknowledgements: none pending by default.
         Vec::<Value>::new()
+    } else if sql.contains("agent_version") {
+        // Agent-reported versions: none by default.
+        Vec::<Value>::new()
     } else if sql.contains("host_hourly") {
         vec![json!({
             "host": "gw", "source_type": "unifi", "address": "192.168.1.1", "transport": "udp",
@@ -673,6 +676,14 @@ async fn installers_contain_the_agent_the_ca_and_a_certified_address() {
         StatusCode::NO_CONTENT
     );
     assert!(!dir.path().join(format!("agents/commands/{mac_serial}")).exists());
+
+    // Updating refuses gracefully until the agent has reported which build it runs (the
+    // stub reports none), rather than pushing a binary blindly.
+    let pc_serial = certs.iter().find(|c| c.name == "pc-7").unwrap().serial.clone();
+    assert_eq!(
+        api.post(&format!("/api/agent/certs/{pc_serial}/update"), &cookie, json!({})).await.status(),
+        StatusCode::BAD_REQUEST
+    );
 
     // A one-time install token downloads the installer with no session, once.
     let minted = body(

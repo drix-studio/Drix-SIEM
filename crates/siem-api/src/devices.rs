@@ -53,6 +53,11 @@ pub struct Device {
     events_24h: u64,
     /// Events in each of the last 24 hours, oldest first.
     hourly: Vec<u64>,
+    /// For an agent, the short id (first 12 hex of its binary hash) it reports, if any.
+    agent_version: Option<String>,
+    /// True when the agent's binary differs from the one the SIEM would install now, so
+    /// the device needs updating. Always false for non-agents and unknown versions.
+    update_available: bool,
 }
 
 pub async fn list(
@@ -76,7 +81,43 @@ pub async fn list(
         LIMIT 2000";
     let rows: Vec<Row> = state.clickhouse.select(sql, &[]).await?;
     let now = Utc::now();
-    Ok(Json(rows.into_iter().map(|row| device(row, now)).collect()))
+    let mut devices: Vec<Device> = rows.into_iter().map(|row| device(row, now)).collect();
+    // Flag agents that are behind the latest build. Only possible when agents are on
+    // (so we know the latest binary hash); otherwise every version is left unknown.
+    if let Some(latest) = crate::agents::current_binary_hashes(&state).await {
+        let reported = agent_versions(&state).await?;
+        for d in devices.iter_mut().filter(|d| d.agent) {
+            if let Some((platform, version)) = reported.get(&d.host) {
+                d.agent_version = Some(version.get(..12).unwrap_or(version).to_owned());
+                // Behind only when we know the latest for its platform and it differs.
+                d.update_available = latest.get(platform.as_str()).is_some_and(|h| h != version);
+            }
+        }
+    }
+    Ok(Json(devices))
+}
+
+/// The version (binary hash) and platform each agent last reported, by host. Read from
+/// the agent's heartbeat events, so it reflects what is actually running out there.
+async fn agent_versions(
+    state: &Arc<AppState>,
+) -> Result<std::collections::HashMap<String, (String, String)>, ApiError> {
+    #[derive(Debug, Deserialize)]
+    struct Reported {
+        host: String,
+        platform: String,
+        version: String,
+    }
+    let sql = "SELECT host,
+            argMax(attributes['agent_platform'], ingested_at) AS platform,
+            argMax(attributes['agent_version'], ingested_at) AS version
+        FROM siem.events
+        WHERE event_type IN ('agent_started', 'agent_alive')
+            AND attributes['agent_version'] != ''
+            AND ingested_at > now() - INTERVAL 2 DAY
+        GROUP BY host";
+    let rows: Vec<Reported> = state.clickhouse.select(sql, &[]).await?;
+    Ok(rows.into_iter().map(|r| (r.host, (r.platform, r.version))).collect())
 }
 
 fn device(row: Row, now: DateTime<Utc>) -> Device {
@@ -104,6 +145,9 @@ fn device(row: Row, now: DateTime<Utc>) -> Device {
         agent,
         events_24h: hourly.iter().sum(),
         hourly,
+        // Filled in by the caller when the latest build is known.
+        agent_version: None,
+        update_available: false,
     }
 }
 

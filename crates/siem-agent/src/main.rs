@@ -28,6 +28,7 @@ mod tail;
 mod transport;
 mod unified_log;
 mod uninstall;
+mod update;
 mod windows;
 
 use std::fs::OpenOptions;
@@ -172,8 +173,35 @@ fn host_name() -> String {
     name.filter(|n| !n.is_empty()).unwrap_or_else(|| "unknown".to_owned())
 }
 
-/// A sign of life, so that silence means something is wrong.
+/// The platform key this build runs on, matching the names the SIEM serves binaries
+/// under, so the dashboard can compare the running agent against the latest build.
+const AGENT_PLATFORM: &str = if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+    "linux-x86_64"
+} else if cfg!(all(target_os = "linux", target_arch = "aarch64")) {
+    "linux-aarch64"
+} else if cfg!(windows) {
+    "windows-x86_64"
+} else {
+    "macos"
+};
+
+/// The sha256 of the running agent binary, as hex. This is the agent's version: it
+/// changes with every build, so the SIEM can tell an agent apart from the latest one
+/// just by comparing it to the hash of the binary it would install now. None if the
+/// binary cannot be read (then the dashboard simply shows no version).
+fn binary_hash() -> Option<String> {
+    use sha2::{Digest, Sha256};
+    let path = std::env::current_exe().ok()?;
+    let bytes = std::fs::read(path).ok()?;
+    Some(Sha256::digest(&bytes).iter().map(|b| format!("{b:02x}")).collect())
+}
+
+/// A sign of life, so that silence means something is wrong. Also carries the agent's
+/// version (its binary hash) and platform, so the Devices page can flag agents that
+/// are behind the latest build.
 async fn report_status(queue: Queue) {
+    // Hashing the binary reads it off disk once; do it off the runtime thread.
+    let version = tokio::task::spawn_blocking(binary_hash).await.ok().flatten();
     let mut started = false;
     loop {
         let dropped = queue.dropped();
@@ -183,7 +211,10 @@ async fn report_status(queue: Queue) {
             ("agent_started", format!("The agent {} started", env!("CARGO_PKG_VERSION")))
         };
         started = true;
-        let mut event = AgentEvent::new(Category::System, event_type, message).field("events_lost", dropped);
+        let mut event = AgentEvent::new(Category::System, event_type, message)
+            .field("events_lost", dropped)
+            .field("agent_platform", AGENT_PLATFORM)
+            .field("agent_version", version.as_deref().unwrap_or(""));
         event.process = "siem-agent".to_owned();
         queue.push(event);
         tokio::time::sleep(Duration::from_secs(15 * 60)).await;

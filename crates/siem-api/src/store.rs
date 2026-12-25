@@ -842,6 +842,17 @@ impl Store {
         .await
     }
 
+    /// The device name on a certificate (the host the agent reports as), or None if the
+    /// serial is unknown.
+    pub async fn agent_cert_name(&self, serial: &str) -> anyhow::Result<Option<String>> {
+        let serial = serial.to_owned();
+        self.run(move |db| {
+            db.query_row("SELECT name FROM agent_certs WHERE serial = ?1", [serial], |row| row.get(0))
+                .optional()
+        })
+        .await
+    }
+
     /// Queues a command for an agent. Replaces any command already waiting for it.
     /// `arg` carries the command's parameter (the PID for `kill`, empty otherwise).
     /// Returns false if the serial is unknown.

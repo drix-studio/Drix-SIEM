@@ -1,4 +1,5 @@
 import {
+  ArrowUpCircleIcon,
   CircleAlertIcon,
   InfoIcon,
   KeyIcon,
@@ -98,8 +99,18 @@ export function Activity({ hourly }: { hourly: number[] }) {
  * its certificate), copy the device's uninstall key for the local `--uninstall`, or
  * just revoke. Needs the manage_devices permission, enforced by the API too.
  */
-export function DeviceActions({ cert, onChange }: { cert: AgentCert; onChange: () => void }) {
-  const [dialog, setDialog] = useState<null | 'uninstall' | 'revoke' | 'cancel' | 'isolate' | 'details'>(null)
+export function DeviceActions({
+  cert,
+  updateAvailable = false,
+  onChange,
+}: {
+  cert: AgentCert
+  updateAvailable?: boolean
+  onChange: () => void
+}) {
+  const [dialog, setDialog] = useState<null | 'uninstall' | 'revoke' | 'cancel' | 'isolate' | 'details' | 'update'>(
+    null,
+  )
   const [busy, setBusy] = useState(false)
   const [reason, setReason] = useState('')
   const pending = cert.pending_command === 'uninstall'
@@ -142,6 +153,11 @@ export function DeviceActions({ cert, onChange }: { cert: AgentCert; onChange: (
           </Button>
         </DropdownMenuTrigger>
         <DropdownMenuContent align="end" className="w-56">
+          {updateAvailable && cert.status === 'active' && (
+            <DropdownMenuItem onSelect={() => setDialog('update')}>
+              <ArrowUpCircleIcon aria-hidden /> Update agent…
+            </DropdownMenuItem>
+          )}
           {cert.status === 'active' && (
             <DropdownMenuItem
               variant="destructive"
@@ -268,6 +284,15 @@ export function DeviceActions({ cert, onChange }: { cert: AgentCert; onChange: (
           </DialogFooter>
         </DialogContent>
       </Dialog>
+      <ConfirmDialog
+        open={dialog === 'update'}
+        onOpenChange={(o) => !o && setDialog(null)}
+        title={`Update the agent on ${cert.name}?`}
+        description="The SIEM sends the latest signed agent build down to this machine; the agent checks the signature, replaces its own binary and restarts. It keeps running the current build until the new one is verified, and reports back when it has updated."
+        confirmLabel="Update agent"
+        busy={busy}
+        onConfirm={() => run(() => api.updateAgent(cert.serial), `Update sent to ${cert.name}`)}
+      />
       <ConfirmDialog
         open={dialog === 'revoke'}
         onOpenChange={(o) => !o && setDialog(null)}
