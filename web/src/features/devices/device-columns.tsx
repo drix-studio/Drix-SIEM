@@ -13,9 +13,10 @@ const KINDS: Record<string, string> = {
 }
 const kindName = (device: Device) => KINDS[device.source_type] ?? device.source_type
 
-/** The label shown next to a device that has a command waiting for it. */
+/** The label shown next to a device that has a command waiting for it. Uninstall is
+ *  left out: the Status column shows the whole uninstall lifecycle on its own. */
 const pendingLabel = (command: string | null | undefined): string | null =>
-  ({ uninstall: 'uninstalling', isolate: 'isolated', unisolate: 'restoring', kill: 'killing' })[command ?? ''] ?? null
+  ({ isolate: 'isolated', unisolate: 'restoring', kill: 'killing' })[command ?? ''] ?? null
 
 /** The device columns. `certFor` maps an agent device to its certificate (for the
  *  actions menu); it returns nothing for devices that are not managed agents. */
@@ -28,8 +29,8 @@ export function deviceColumns(opts: {
     {
       id: 'status',
       header: 'Status',
-      meta: { className: 'w-24' },
-      cell: ({ row }) => <DeviceStatus device={row.original} />,
+      meta: { className: 'w-28' },
+      cell: ({ row }) => <DeviceStatus device={row.original} cert={opts.certFor(row.original)} />,
     },
     {
       id: 'device',

@@ -1,7 +1,10 @@
 import {
   CircleAlertIcon,
+  InfoIcon,
   KeyIcon,
+  Loader2Icon,
   MoreVerticalIcon,
+  PackageXIcon,
   ShieldOffIcon,
   Trash2Icon,
   WifiIcon,
@@ -13,16 +16,49 @@ import { toast } from 'sonner'
 import { ConfirmDialog } from '@/components/confirm-dialog'
 import { Button } from '@/components/ui/button'
 import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from '@/components/ui/dialog'
+import {
   DropdownMenu,
   DropdownMenuContent,
   DropdownMenuItem,
   DropdownMenuSeparator,
   DropdownMenuTrigger,
 } from '@/components/ui/dropdown-menu'
+import { Label } from '@/components/ui/label'
+import { Textarea } from '@/components/ui/textarea'
 import { type AgentCert, api, type Device, errorText } from '@/lib/api'
-import { number } from '@/lib/format'
+import { full, number } from '@/lib/format'
 
-export function DeviceStatus({ device }: { device: Device }) {
+export function DeviceStatus({ device, cert }: { device: Device; cert?: AgentCert }) {
+  // An agent's lifecycle, when it has one, takes over the status cell; everything else
+  // falls back to whether logs are still arriving.
+  if (cert?.status === 'uninstalled') {
+    return (
+      <span className="inline-flex items-center gap-1.5 text-muted-foreground">
+        <PackageXIcon aria-hidden className="size-3.5" /> Uninstalled
+      </span>
+    )
+  }
+  if (cert?.status === 'uninstalling') {
+    return (
+      <span className="inline-flex items-center gap-1.5 font-medium text-warning">
+        <Loader2Icon aria-hidden className="size-3.5 animate-spin" /> Uninstalling
+      </span>
+    )
+  }
+  if (cert?.status === 'revoked') {
+    return (
+      <span className="inline-flex items-center gap-1.5 text-muted-foreground">
+        <ShieldOffIcon aria-hidden className="size-3.5" /> Revoked
+      </span>
+    )
+  }
   if (device.status === 'quiet') {
     return (
       <span className="inline-flex items-center gap-1.5 font-medium text-warning">
@@ -63,8 +99,9 @@ export function Activity({ hourly }: { hourly: number[] }) {
  * just revoke. Needs the manage_devices permission, enforced by the API too.
  */
 export function DeviceActions({ cert, onChange }: { cert: AgentCert; onChange: () => void }) {
-  const [dialog, setDialog] = useState<null | 'uninstall' | 'revoke' | 'cancel' | 'isolate'>(null)
+  const [dialog, setDialog] = useState<null | 'uninstall' | 'revoke' | 'cancel' | 'isolate' | 'details'>(null)
   const [busy, setBusy] = useState(false)
+  const [reason, setReason] = useState('')
   const pending = cert.pending_command === 'uninstall'
   const isolated = cert.pending_command === 'isolate'
   const pendingKill = cert.pending_command === 'kill'
@@ -105,13 +142,25 @@ export function DeviceActions({ cert, onChange }: { cert: AgentCert; onChange: (
           </Button>
         </DropdownMenuTrigger>
         <DropdownMenuContent align="end" className="w-56">
-          {pending ? (
+          {cert.status === 'active' && (
+            <DropdownMenuItem
+              variant="destructive"
+              onSelect={() => {
+                setReason('')
+                setDialog('uninstall')
+              }}
+            >
+              <Trash2Icon aria-hidden /> Uninstall agent…
+            </DropdownMenuItem>
+          )}
+          {pending && (
             <DropdownMenuItem onSelect={() => setDialog('cancel')}>
               <XCircleIcon aria-hidden /> Cancel pending uninstall
             </DropdownMenuItem>
-          ) : (
-            <DropdownMenuItem variant="destructive" onSelect={() => setDialog('uninstall')}>
-              <Trash2Icon aria-hidden /> Uninstall agent…
+          )}
+          {cert.uninstall_requested_at && (
+            <DropdownMenuItem onSelect={() => setDialog('details')}>
+              <InfoIcon aria-hidden /> Uninstall details…
             </DropdownMenuItem>
           )}
           {pendingKill && (
@@ -150,16 +199,75 @@ export function DeviceActions({ cert, onChange }: { cert: AgentCert; onChange: (
           )}
         </DropdownMenuContent>
       </DropdownMenu>
-      <ConfirmDialog
-        open={dialog === 'uninstall'}
-        onOpenChange={(o) => !o && setDialog(null)}
-        title={`Uninstall the agent on ${cert.name}?`}
-        description="The SIEM asks the agent to remove itself from that machine the next time it connects, and revokes its certificate so it cannot send logs meanwhile. Events it already sent stay in the SIEM. To reinstall later, add the device again."
-        confirmLabel="Uninstall agent"
-        destructive
-        busy={busy}
-        onConfirm={() => run(() => api.uninstallAgent(cert.serial), `Uninstall requested for ${cert.name}`)}
-      />
+      <Dialog open={dialog === 'uninstall'} onOpenChange={(o) => !o && setDialog(null)}>
+        <DialogContent className="sm:max-w-md">
+          <DialogHeader>
+            <DialogTitle>Uninstall the agent on {cert.name}?</DialogTitle>
+            <DialogDescription>
+              The SIEM asks the agent to remove itself from that machine the next time it connects, and revokes its
+              certificate so it cannot send logs meanwhile. The agent reports back when it is done, and the device shows
+              as uninstalled. Events it already sent stay in the SIEM. To reinstall later, add the device again.
+            </DialogDescription>
+          </DialogHeader>
+          <div className="grid gap-2">
+            <Label htmlFor="uninstall-reason">Reason (optional, shown on the device afterwards)</Label>
+            <Textarea
+              id="uninstall-reason"
+              value={reason}
+              onChange={(e) => setReason(e.target.value)}
+              maxLength={500}
+              rows={3}
+              placeholder="e.g. decommissioned, reinstalling, replaced hardware"
+            />
+          </div>
+          <DialogFooter>
+            <Button type="button" variant="ghost" disabled={busy} onClick={() => setDialog(null)}>
+              Cancel
+            </Button>
+            <Button
+              type="button"
+              variant="destructive"
+              disabled={busy}
+              onClick={() => run(() => api.uninstallAgent(cert.serial, reason.trim()), `Uninstall requested for ${cert.name}`)}
+            >
+              {busy ? 'Working…' : 'Uninstall agent'}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+      <Dialog open={dialog === 'details'} onOpenChange={(o) => !o && setDialog(null)}>
+        <DialogContent className="sm:max-w-md">
+          <DialogHeader>
+            <DialogTitle>Uninstall of {cert.name}</DialogTitle>
+            <DialogDescription>
+              {cert.status === 'uninstalled'
+                ? 'The agent confirmed it removed itself from the machine.'
+                : 'Requested — waiting for the agent to connect and confirm.'}
+            </DialogDescription>
+          </DialogHeader>
+          <dl className="grid grid-cols-[6rem_1fr] gap-x-4 gap-y-2.5 text-sm">
+            <dt className="text-muted-foreground">Reason</dt>
+            <dd>{cert.uninstall_reason?.trim() || <span className="text-muted-foreground">None given</span>}</dd>
+            <dt className="text-muted-foreground">Requested by</dt>
+            <dd>{cert.uninstall_requested_by ?? '—'}</dd>
+            <dt className="text-muted-foreground">Requested</dt>
+            <dd>{cert.uninstall_requested_at ? full(cert.uninstall_requested_at) : '—'}</dd>
+            <dt className="text-muted-foreground">Confirmed</dt>
+            <dd>
+              {cert.uninstall_confirmed_at ? (
+                full(cert.uninstall_confirmed_at)
+              ) : (
+                <span className="text-muted-foreground">Not yet</span>
+              )}
+            </dd>
+          </dl>
+          <DialogFooter>
+            <Button type="button" variant="ghost" onClick={() => setDialog(null)}>
+              Close
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
       <ConfirmDialog
         open={dialog === 'revoke'}
         onOpenChange={(o) => !o && setDialog(null)}

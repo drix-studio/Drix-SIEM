@@ -195,6 +195,15 @@ export interface AgentCert {
   uninstall_key: string | null
   /** The command waiting for this agent ("uninstall"), if any. */
   pending_command: string | null
+  /** The agent's lifecycle: active, uninstalling (asked, not yet confirmed),
+   *  uninstalled (the agent reported back) or revoked. */
+  status: 'active' | 'uninstalling' | 'uninstalled' | 'revoked'
+  /** Why it was uninstalled, who asked, when, and when the agent confirmed. Null
+   *  until an uninstall is requested. */
+  uninstall_reason: string | null
+  uninstall_requested_by: string | null
+  uninstall_requested_at: string | null
+  uninstall_confirmed_at: string | null
 }
 
 export interface IntelSource {
@@ -285,9 +294,10 @@ export const api = {
   intel: (_query: URLSearchParams, signal: AbortSignal) => request<IntelSource[]>('/intel', { signal }),
   agentInfo: (_query: URLSearchParams, signal: AbortSignal) => request<AgentInfo>('/agent', { signal }),
   agentCerts: (_query: URLSearchParams, signal: AbortSignal) => request<AgentCert[]>('/agent/certs', { signal }),
-  /** Tells the agent to uninstall itself, and revokes its certificate. */
-  uninstallAgent: (serial: string) =>
-    request<void>(`/agent/certs/${encodeURIComponent(serial)}/uninstall`, post({})),
+  /** Tells the agent to uninstall itself, and revokes its certificate. The optional
+   *  reason is recorded and shown on the device afterwards. */
+  uninstallAgent: (serial: string, reason: string) =>
+    request<void>(`/agent/certs/${encodeURIComponent(serial)}/uninstall`, post({ reason })),
   /** Clears a pending uninstall before the agent has acted on it. */
   cancelAgentCommand: (serial: string) =>
     request<void>(`/agent/certs/${encodeURIComponent(serial)}/cancel-command`, post({})),
