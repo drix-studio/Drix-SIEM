@@ -59,6 +59,25 @@ impl AgentEvent {
         }
     }
 
+    /// The agent's report that it has carried out a command the SIEM sent it (see
+    /// [`crate::transport`]). The SIEM matches it to the device by `serial`, flips the
+    /// device to its new state (e.g. "uninstalled") and clears the pending command, so
+    /// an operator sees the outcome instead of a request that hangs forever. `detail`
+    /// is empty on success and a short reason on failure.
+    pub fn command_ack(serial: &str, command: &'static str, outcome: Outcome, detail: &str) -> Self {
+        let message = if outcome == Outcome::Success {
+            format!("the agent carried out the {command} command")
+        } else {
+            format!("the agent could not carry out the {command} command: {detail}")
+        };
+        let mut event = AgentEvent::new(Category::System, "agent_command", message)
+            .field("serial", serial)
+            .field("command", command)
+            .field("detail", detail);
+        event.outcome = outcome;
+        event
+    }
+
     pub fn field(mut self, name: &'static str, value: impl ToString) -> Self {
         let value = value.to_string();
         if !value.is_empty() {

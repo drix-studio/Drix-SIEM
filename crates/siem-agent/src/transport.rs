@@ -16,6 +16,8 @@ use tokio::time::{sleep, timeout};
 use tokio_rustls::TlsConnector;
 use tokio_rustls::client::TlsStream;
 
+use siem_schema::Outcome;
+
 use crate::event::AgentEvent;
 
 const TIMEOUT: Duration = Duration::from_secs(10);
@@ -209,18 +211,10 @@ impl Transport {
                         // End of stream: the collector hung up.
                         Ok(0) => bail!("closed by the collector"),
                         Ok(_) => {
-                            if let Some(command) = self.command.as_ref().and_then(|c| c.verify(&line)) {
-                                match command.kind.as_str() {
-                                    "uninstall" => {
-                                        crate::uninstall::perform();
-                                        tracing::info!("uninstalling on the SIEM's request; stopping");
-                                        std::process::exit(0);
-                                    }
-                                    "kill" => crate::respond::kill(&command.arg),
-                                    "isolate" => crate::respond::isolate(&self.server),
-                                    "unisolate" => crate::respond::unisolate(),
-                                    other => tracing::warn!(command = other, "ignoring an unknown command"),
-                                }
+                            if let Some(auth) = self.command.as_ref()
+                                && let Some(command) = auth.verify(&line)
+                            {
+                                self.act_on(&command, &auth.serial, &mut writer).await?;
                             }
                             // Anything else from the collector is ignored.
                             continue;
@@ -230,17 +224,73 @@ impl Transport {
                 }
             }
             if let Some(event) = pending.as_ref() {
-                let message = event.to_syslog(&self.host);
-                // Octet counting: the length comes first, so content cannot break framing.
-                let frame = format!("{} {message}", message.len());
-                timeout(TIMEOUT, async {
-                    writer.write_all(frame.as_bytes()).await?;
-                    writer.flush().await
-                })
-                .await
-                .context("timed out")??;
+                self.send_event(&mut writer, event).await?;
                 *pending = None;
             }
         }
+    }
+
+    /// Carries out a verified command and reports the outcome back to the SIEM over the
+    /// same connection, so an operator sees what happened instead of a request that
+    /// hangs. Uninstall reports success and then stops the agent.
+    async fn act_on<W: AsyncWriteExt + Unpin>(
+        &self,
+        command: &Command,
+        serial: &str,
+        writer: &mut W,
+    ) -> anyhow::Result<()> {
+        // A static name for the acknowledgement; also rejects unknown kinds.
+        let kind: &'static str = match command.kind.as_str() {
+            "uninstall" => "uninstall",
+            "kill" => "kill",
+            "isolate" => "isolate",
+            "unisolate" => "unisolate",
+            other => {
+                tracing::warn!(command = other, "ignoring an unknown command");
+                return Ok(());
+            }
+        };
+        if kind == "uninstall" {
+            crate::uninstall::perform();
+            tracing::info!("uninstalling on the SIEM's request; stopping");
+            // Confirm before we go. Best effort: the agent is leaving either way, but a
+            // flushed ack is what lets the dashboard show "uninstalled".
+            let ack = AgentEvent::command_ack(serial, "uninstall", Outcome::Success, "");
+            if let Err(error) = self.send_event(writer, &ack).await {
+                tracing::warn!(%error, "could not confirm the uninstall to the SIEM");
+            }
+            std::process::exit(0);
+        }
+        let result = match kind {
+            "kill" => crate::respond::kill(&command.arg),
+            "isolate" => crate::respond::isolate(&self.server),
+            "unisolate" => crate::respond::unisolate(),
+            // The arms above cover every kind that reaches here.
+            _ => return Ok(()),
+        };
+        let (outcome, detail) = match result {
+            Ok(()) => (Outcome::Success, String::new()),
+            Err(reason) => (Outcome::Failure, reason),
+        };
+        let ack = AgentEvent::command_ack(serial, kind, outcome, &detail);
+        self.send_event(writer, &ack).await
+    }
+
+    /// Writes one event to the collector as an octet-counted syslog frame: the length
+    /// comes first, so content cannot break framing.
+    async fn send_event<W: AsyncWriteExt + Unpin>(
+        &self,
+        writer: &mut W,
+        event: &AgentEvent,
+    ) -> anyhow::Result<()> {
+        let message = event.to_syslog(&self.host);
+        let frame = format!("{} {message}", message.len());
+        timeout(TIMEOUT, async {
+            writer.write_all(frame.as_bytes()).await?;
+            writer.flush().await
+        })
+        .await
+        .context("timed out")??;
+        Ok(())
     }
 }

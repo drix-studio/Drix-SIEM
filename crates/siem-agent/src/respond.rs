@@ -16,18 +16,29 @@ const ISOLATE_TABLE: &str = "drix_isolate";
 #[cfg(target_os = "linux")]
 const ISOLATE_MINUTES: u32 = 30;
 
-/// Ends the process with this PID. The PID is validated as digits before use.
+/// Ends the process with this PID. The PID is validated as digits before use. Returns
+/// `Ok(())` when the process was killed, or `Err(reason)` with a short reason for the
+/// acknowledgement the agent sends back to the SIEM.
 #[cfg(target_os = "linux")]
-pub fn kill(pid: &str) {
+pub fn kill(pid: &str) -> Result<(), String> {
     if pid.is_empty() || !pid.bytes().all(|b| b.is_ascii_digit()) {
         tracing::warn!(pid, "ignoring a kill command with a non-numeric PID");
-        return;
+        return Err("the PID was not a number".to_owned());
     }
     // SIGKILL cannot be caught or ignored, so a hostile process cannot survive it.
     match std::process::Command::new("kill").args(["-KILL", pid]).status() {
-        Ok(status) if status.success() => tracing::info!(pid, "killed a process on the SIEM's request"),
-        Ok(_) => tracing::warn!(pid, "could not kill the process (already gone, or not permitted)"),
-        Err(error) => tracing::error!(%error, "could not run kill"),
+        Ok(status) if status.success() => {
+            tracing::info!(pid, "killed a process on the SIEM's request");
+            Ok(())
+        }
+        Ok(_) => {
+            tracing::warn!(pid, "could not kill the process (already gone, or not permitted)");
+            Err("the process was already gone, or could not be killed".to_owned())
+        }
+        Err(error) => {
+            tracing::error!(%error, "could not run kill");
+            Err(format!("could not run kill: {error}"))
+        }
     }
 }
 
@@ -42,10 +53,10 @@ fn collector_port(server: &str) -> Option<u16> {
 /// DNS, and traffic to the collector's port (so the agent can keep reporting and
 /// reconnect). Also schedules an automatic lift after [`ISOLATE_MINUTES`].
 #[cfg(target_os = "linux")]
-pub fn isolate(server: &str) {
+pub fn isolate(server: &str) -> Result<(), String> {
     let Some(port) = collector_port(server) else {
         tracing::error!(server, "cannot isolate: the collector port is unknown");
-        return;
+        return Err("the collector port is unknown".to_owned());
     };
     // A self-contained ruleset in its own table, so lifting it is one delete and it
     // does not disturb any firewall the machine already runs.
@@ -77,15 +88,19 @@ pub fn isolate(server: &str) {
         Ok(()) => {
             tracing::warn!("isolated this machine from the network on the SIEM's request");
             schedule_auto_lift();
+            Ok(())
         }
-        Err(error) => tracing::error!(%error, "could not isolate this machine"),
+        Err(error) => {
+            tracing::error!(%error, "could not isolate this machine");
+            Err(format!("could not apply the firewall ruleset: {error}"))
+        }
     }
 }
 
 /// Restores normal networking by removing the isolation table, and cancels the pending
 /// automatic lift.
 #[cfg(target_os = "linux")]
-pub fn unisolate() {
+pub fn unisolate() -> Result<(), String> {
     match run_nft(&format!("delete table inet {ISOLATE_TABLE}")) {
         Ok(()) => tracing::warn!("restored this machine's network on the SIEM's request"),
         // Not an error worth shouting about: it may simply not have been isolated.
@@ -94,6 +109,9 @@ pub fn unisolate() {
     let _ = std::process::Command::new("systemctl")
         .args(["stop", "drix-agent-unisolate.timer"])
         .status();
+    // Restoring is best-effort and reports success either way: the goal state (not
+    // isolated) holds whether or not a table was there to remove.
+    Ok(())
 }
 
 /// Schedules a one-off `nft delete` after [`ISOLATE_MINUTES`] via a transient systemd
@@ -143,16 +161,19 @@ fn run_nft(input: &str) -> std::io::Result<()> {
 // Response actions are implemented for Linux only. On other systems they are accepted
 // (the signature still proves the SIEM sent them) but do nothing but say so.
 #[cfg(not(target_os = "linux"))]
-pub fn kill(_pid: &str) {
+pub fn kill(_pid: &str) -> Result<(), String> {
     tracing::warn!("a kill command was received, but this platform does not support it");
+    Err("not supported on this platform".to_owned())
 }
 #[cfg(not(target_os = "linux"))]
-pub fn isolate(_server: &str) {
+pub fn isolate(_server: &str) -> Result<(), String> {
     tracing::warn!("an isolate command was received, but this platform does not support it");
+    Err("not supported on this platform".to_owned())
 }
 #[cfg(not(target_os = "linux"))]
-pub fn unisolate() {
+pub fn unisolate() -> Result<(), String> {
     tracing::warn!("an unisolate command was received, but this platform does not support it");
+    Err("not supported on this platform".to_owned())
 }
 
 #[cfg(test)]
