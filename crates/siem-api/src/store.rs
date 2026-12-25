@@ -339,11 +339,11 @@ impl Store {
                 )?;
                 db.execute(
                     "UPDATE users SET permissions = ?1 WHERE role_id IS NULL",
-                    [crate::perm::to_json(&crate::perm::Permission::ALL.to_vec())],
+                    [crate::perm::to_json(crate::perm::Permission::ALL)],
                 )?;
             } else {
                 db.execute("UPDATE users SET permissions = ?1", [crate::perm::to_json(
-                    &crate::perm::Permission::ALL.to_vec(),
+                    crate::perm::Permission::ALL,
                 )])?;
             }
         }
