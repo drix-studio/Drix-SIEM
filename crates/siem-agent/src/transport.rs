@@ -268,6 +268,15 @@ impl Transport {
             std::process::exit(0);
         }
         if kind == "update" {
+            // Already running the requested build? Then this is a command re-sent after
+            // we restarted onto it (the collector resends until the SIEM clears it, and a
+            // restart resets the in-memory dedup). Confirm and keep running — never swap
+            // and exit again, which would be a restart loop.
+            if crate::update::running_hash().as_deref() == Some(command.arg.as_str()) {
+                tracing::info!("already on the requested build; nothing to update");
+                let ack = AgentEvent::command_ack(serial, "update", Outcome::Success, "");
+                return self.send_event(writer, &ack).await;
+            }
             match self.apply_update(command) {
                 Ok(()) => {
                     tracing::info!("updated on the SIEM's request; restarting");

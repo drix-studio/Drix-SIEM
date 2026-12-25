@@ -185,23 +185,12 @@ const AGENT_PLATFORM: &str = if cfg!(all(target_os = "linux", target_arch = "x86
     "macos"
 };
 
-/// The sha256 of the running agent binary, as hex. This is the agent's version: it
-/// changes with every build, so the SIEM can tell an agent apart from the latest one
-/// just by comparing it to the hash of the binary it would install now. None if the
-/// binary cannot be read (then the dashboard simply shows no version).
-fn binary_hash() -> Option<String> {
-    use sha2::{Digest, Sha256};
-    let path = std::env::current_exe().ok()?;
-    let bytes = std::fs::read(path).ok()?;
-    Some(Sha256::digest(&bytes).iter().map(|b| format!("{b:02x}")).collect())
-}
-
 /// A sign of life, so that silence means something is wrong. Also carries the agent's
 /// version (its binary hash) and platform, so the Devices page can flag agents that
 /// are behind the latest build.
 async fn report_status(queue: Queue) {
     // Hashing the binary reads it off disk once; do it off the runtime thread.
-    let version = tokio::task::spawn_blocking(binary_hash).await.ok().flatten();
+    let version = tokio::task::spawn_blocking(update::running_hash).await.ok().flatten();
     let mut started = false;
     loop {
         let dropped = queue.dropped();

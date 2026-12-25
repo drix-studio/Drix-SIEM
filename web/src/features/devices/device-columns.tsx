@@ -16,7 +16,7 @@ const kindName = (device: Device) => KINDS[device.source_type] ?? device.source_
 /** The label shown next to a device that has a command waiting for it. Uninstall is
  *  left out: the Status column shows the whole uninstall lifecycle on its own. */
 const pendingLabel = (command: string | null | undefined): string | null =>
-  ({ isolate: 'isolated', unisolate: 'restoring', kill: 'killing' })[command ?? ''] ?? null
+  ({ isolate: 'isolated', unisolate: 'restoring', kill: 'killing', update: 'updating' })[command ?? ''] ?? null
 
 /** The device columns. `certFor` maps an agent device to its certificate (for the
  *  actions menu); it returns nothing for devices that are not managed agents. */
@@ -46,7 +46,7 @@ export function deviceColumns(opts: {
               {kindName(device)}
               <span className="@3xl:hidden"> · {device.address}</span>
               {pending && <span className="text-warning"> · {pending}</span>}
-              {device.update_available && (
+              {device.update_available && !pending && (
                 <span className="text-info" title={device.agent_version ? `Running build ${device.agent_version}` : undefined}>
                   {' '}
                   · update available

@@ -5,6 +5,17 @@
 //! place. The running process keeps the old inode until it exits; systemd then starts
 //! the new file (`Restart=always`).
 
+/// The sha256 of the running agent binary, as hex. This is the agent's version: it
+/// changes with every build, so the SIEM can tell an agent apart from the latest one,
+/// and the agent can tell whether an update command has already been applied. None if
+/// the binary cannot be read.
+pub fn running_hash() -> Option<String> {
+    use sha2::{Digest, Sha256};
+    let path = std::env::current_exe().ok()?;
+    let bytes = std::fs::read(path).ok()?;
+    Some(Sha256::digest(&bytes).iter().map(|b| format!("{b:02x}")).collect())
+}
+
 /// Writes `bytes` over the running executable, atomically. Returns a short reason on
 /// failure, for the acknowledgement the agent sends back to the SIEM.
 #[cfg(unix)]
